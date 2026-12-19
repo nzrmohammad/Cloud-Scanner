@@ -160,12 +160,12 @@ def fast_tcp_filter(
     if total == 0:
         return []
 
-    # Cap concurrent TCP handshakes to avoid ephemeral port exhaustion while keeping pre-filter fast
+    # Keep TCP pre-filter concurrency balanced to avoid ISP/NAT SYN throttling while staying fast
     if os.name == "nt":
-        max_w = min(max(workers * 4, 60), total, 150)
+        max_w = min(max(workers * 2, 30), total, 60)
         linger_bytes = struct.pack("HH", 1, 0)
     else:
-        max_w = min(max(workers * 4, 80), total, 200)
+        max_w = min(max(workers * 3, 60), total, 120)
         linger_bytes = struct.pack("ii", 1, 0)
     alive: List[Tuple[str, int]] = []
 
@@ -268,8 +268,8 @@ def _probe_via_proxies(
     if requests is None:
         return ScanResult(ip=ip, port=port, ok=False, error="Python package requests[socks] is not installed"), ""
     start = time.perf_counter()
-    req_timeout = (min(1.5, float(timeout)), float(timeout))
-    r = requests.get(url, proxies=proxies, timeout=req_timeout, headers={"User-Agent": APP_HEADER})
+    # Use scalar timeout: PySocks/urllib3 applies tuple[0] to the socksocket itself, truncating TLS/WS/read timing
+    r = requests.get(url, proxies=proxies, timeout=timeout, headers={"User-Agent": APP_HEADER})
     latency = (time.perf_counter() - start) * 1000
     if 200 <= r.status_code < 400:
         colo = parse_cf_colo(r.text[:500]) if (r.text and "colo=" in r.text[:500]) else None
@@ -416,10 +416,11 @@ def speed_test_ip(
 
                     try:
                         w_req_start = time.perf_counter()
-                        warmup_deadline = w_req_start + min(3.0, float(timeout))
+                        warmup_timeout = min(4.0, float(timeout))
+                        warmup_deadline = w_req_start + warmup_timeout
                         with session.get(
                             warmup_url,
-                            timeout=min(3.0, float(timeout)),
+                            timeout=warmup_timeout,
                             stream=True,
                             headers={"User-Agent": APP_HEADER},
                         ) as w:
@@ -826,6 +827,7 @@ def longevity_test_ip(
     total_bytes = 0
     stall_duration = 0.0
     aborted = False
+    last_http_error = ""
 
     try:
         with XrayProcess(xray, v, ip, port, loglevel=loglevel, ready_timeout=min(3.0, float(timeout))) as xp:
@@ -853,8 +855,19 @@ def longevity_test_ip(
                     ) as r:
                         if not (200 <= r.status_code < 400):
                             stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - last_chunk_time))
+                            if r.status_code == 429:
+                                last_http_error = "HTTP 429 (rate-limited)"
+                                backoff = min(2.0, rem)
+                            else:
+                                last_http_error = f"HTTP {r.status_code}"
+                                backoff = min(0.2, rem)
                             logger.debug("Longevity HTTP status %d for %s", r.status_code, out.endpoint)
-                            time.sleep(min(0.2, rem))
+                            if abort_event is not None:
+                                if abort_event.wait(backoff):
+                                    aborted = True
+                                    break
+                            else:
+                                time.sleep(backoff)
                             continue
 
                         chunk_read = False
@@ -912,6 +925,8 @@ def longevity_test_ip(
             raw_loss_pct = min(100.0, (stall_duration / elapsed) * 100.0)
             if total_bytes == 0:
                 loss_pct = 100.0
+                if last_http_error and not out.error:
+                    out.error = last_http_error
             else:
                 loss_pct = raw_loss_pct
 
@@ -1185,8 +1200,8 @@ def run_scan(
     if use_tcp_prefilter and len(target_pairs) > 1:
         if on_stage:
             on_stage("Fast TCP Pre-filter", f"Testing TCP connectivity on {len(target_pairs)} candidate endpoints...", "cyan")
-        tcp_workers = max(20, concurrency * 3)
-        tcp_timeout = min(1.0, float(timeout))
+        tcp_workers = min(60, max(20, concurrency * 2))
+        tcp_timeout = min(1.5, float(timeout))
         if make_tcp_reporter:
             with make_tcp_reporter(len(target_pairs)) as ui_tcp_cb:
                 def _combined_tcp_cb(done: int, total_items: int, alive_count: int) -> None:

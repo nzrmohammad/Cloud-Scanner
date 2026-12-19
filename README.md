@@ -35,10 +35,10 @@
 ## ⚡ Key Features
 
 - **🚀 Ultra-Fast TCP Pre-filter**: Eliminates non-responsive IPs with high-concurrency non-blocking TCP handshakes before spawning proxy processes (up to 10x faster).
-- **🔬 Real Xray-core Inbound Testing**: Measures genuine TLS handshakes and latency through temporary in-memory Xray SOCKS5 instances without modifying system proxy settings.
+- **🔬 Real Xray-core Inbound Testing**: Measures genuine TLS handshakes and latency through parallel batched Xray SOCKS5 instances (`BatchXrayProcess`) without modifying system proxy settings.
 - **🌍 Physical IP Geo-Location (`IP Loc`)**: Automatically resolves and displays the genuine physical host location, city, and ASN of the clean/relay IP (e.g. `[IR] Tehran`, `[DE] Frankfurt`, `[US] Anycast`) using high-speed multi-threaded queries with thread-safe in-memory caching.
 - **🏢 Cloudflare Edge PoP (`Colo`) Resolution**: Concurrently queries Cloudflare trace via the proxy tunnel to detect the exact Cloudflare edge termination airport code (e.g. `[NL] AMS`, `[TR] IST`, `[DE] FRA`).
-- **🛡️ Anti-Drop / Longevity DPI Endurance Testing**: Evaluates connection endurance over sustained continuous traffic (30s continuous flow) with cumulative stall tracking and a rigorous loss threshold (<= 5% packet loss) to detect and filter out endpoints dropped or throttled by ISP DPI firewalls.
+- **🛡️ Anti-Drop / Longevity DPI Endurance Testing**: Evaluates connection endurance over sustained continuous traffic (30s continuous flow) with cumulative stall tracking from the last received chunk, HTTP `429` backoff/diagnostics, and a rigorous loss threshold (<= 5% packet loss) to detect and filter out endpoints dropped or throttled by ISP DPI firewalls.
 - **🌐 Full IPv4 & IPv6 Support**: Built-in support for official Cloudflare IPv6 clean ranges and subnets alongside classic IPv4 ranges.
 - **📊 Jitter & Packet-Loss Stability Analysis**: Performs multi-sample ping evaluations (RFC 3393 / RFC 3550) to identify ultra-stable connections.
 - **⚡ Real Speed Diagnostics**: Measures real **download** and **upload** throughput (`speed.cloudflare.com`) with warm-up TTFB isolation, adaptive payload sizing, and median-filtered multi-burst measurements.
@@ -47,7 +47,8 @@
   - 🎮 **Gaming**: Minimal packet loss, consistent ping, and lowest jitter.
   - 📱 **Streaming / Instagram**: Stability-ranked bandwidth (low loss & jitter ahead of raw burst speed) for smooth video playback.
   - 🌐 **General Browsing**: Lowest latency and fastest initial HTTP handshakes for responsive web browsing.
-- **🔄 Automated Core Downloader & Version Check**: Auto-detects official Xray binaries, checks for newer releases from GitHub, and reports core status on startup.
+- **⚠️ Smart HTTP/TLS Port Mismatch Warning**: Automatically warns when non-TLS Cloudflare HTTP ports (`80, 8080, 8880, 2052, 2082, 2086, 2095`) are combined with `security=tls` or `security=reality` configs (which require `security=none`).
+- **🔄 Automated Core Downloader & Launchers**: Auto-detects official Xray binaries, checks for newer releases from GitHub, reports core status on startup, and includes one-click launchers (`run.bat` / `run.sh`) with `rich`, `requests`, and `PySocks` checks.
 - **🎨 Cross-Platform Terminal UI**: Built with [Rich](https://github.com/Textualize/rich), featuring flicker-free live rendering (`rich.live.Live`), ANSI sequences, keyboard navigation, interactive menus, and alignment-safe Unicode tables.
 - **⚙️ 100% Config-Driven**: Set preferences once in `config.txt` and launch with zero interactive friction.
 - **🗂️ Ready-to-Use Outputs**: Produces CSV reports (with GeoIP & Colo), TXT lists, per-port splits, and ready-to-import `vless://` URLs with location-tagged remarks (e.g. `#Gaming_IR_AMS`).
@@ -115,10 +116,12 @@ Cloud_Scanner/
 │       ├── menus.py            # Flicker-free arrow-driven menus & multi-selectors
 │       └── screens.py          # Startup check, summary tables, results
 │
-├── tests/                      # Automated pytest test suite (100% passing)
+├── tests/                      # Automated pytest test suite (141 passing)
 │   ├── test_analytics.py
+│   ├── test_app.py
 │   ├── test_config.py
 │   ├── test_engine.py
+│   ├── test_engine_reporters.py
 │   ├── test_geoip.py
 │   ├── test_menus.py
 │   ├── test_storage.py
@@ -137,7 +140,8 @@ Cloud_Scanner/
 ├── pyproject.toml              # Project metadata, dev tools & test configuration
 ├── config.txt                  # User configuration file (untracked in git)
 ├── config.example.txt          # Clean template for git
-├── requirements.txt            # Python dependencies (rich, requests)
+├── requirements.txt            # Python dependencies (rich, requests[socks])
+├── run.bat / run.sh            # Quick launcher scripts (Windows / Linux & macOS)
 ├── .gitignore                  # Git exclusion rules
 ├── README.md                   # Project Documentation
 └── main.py                     # Minimal entry-point script
@@ -191,10 +195,11 @@ You can edit `config.txt` to customize default behavior:
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `vless` | *(empty)* | Your complete `vless://...` configuration link. |
-| `ports` | `443, 8443, 2053, 2083, 2087, 2096` | Ports to scan, or `config` to scan only the port in the link. |
+| `ports` | `443, 8443, 2053, 2083, 2087, 2096` | Ports to scan, or `config` to scan only the port in the link. Non-TLS HTTP ports (`80, 8080, ...`) require `security=none`. |
 | `workers` | `30` | Concurrency workers for scanning (optimized for socket stability). |
 | `timeout` | `3` | Connection timeout in seconds. |
 | `tcp_prefilter` | `true` | Ultra-fast TCP pre-filter handshake before Xray tests. |
+| `test_url` | `https://www.gstatic.com/generate_204` | URL used for latency and stability probing. |
 | `max_targets` | `2000` | Maximum target IPs to load (`0` = unlimited, `2000` safely samples huge ranges). |
 | `post_scan_mode` | `full` | Post-scan quality testing: `full`, `stability`, `longevity`, `speed`, or `none`. |
 | `top_targets` | `30` | Number of best-performing endpoints to test for speed/jitter (`0` or `all` = test ALL working IPs). |
@@ -250,7 +255,7 @@ All results, benchmarks, and configuration links are saved to the `results/` fol
 | **`clean_ips_full_tested_vless.txt`** | 🔗 Links | **Full-Tested VLESS Links**: Ready-to-import `vless://` URLs for all deeply tested endpoints, enriched with remark metrics (`#Remark-104.16.1.1:443-AMS_45.2D_12.3U`). |
 | **`clean_ips.txt`** | 📄 Text | **Initial Stage Working Endpoints**: Endpoints that passed the preliminary single-ping Xray TLS handshake. |
 | **`clean_ips_vless.txt`** | 🔗 Links | **Initial Stage VLESS Links**: Ready-to-import `vless://` URLs generated from the initial latency scan with location tags. |
-| **`clean_ips.csv`** | 📊 CSV | **Structured Dataset**: Full CSV report with dedicated columns (`ip`, `port`, `ip_country`, `ip_city`, `ip_org`, `ip_location`, `download_mbps`, `upload_mbps`, `avg_latency_ms`, `jitter_ms`, `packet_loss_pct`, `anti_drop_sustained`, `colo_code`, `colo_location`) for Excel, Google Sheets, or data pipelines. |
+| **`clean_ips.csv`** | 📊 CSV | **Structured Dataset**: Full CSV report with dedicated columns (`ip`, `port`, `ip_country`, `ip_city`, `ip_org`, `ip_location`, `download_mbps`, `upload_mbps`, `ttfb_ms`, `latency_ms`, `jitter_ms`, `packet_loss_pct`, `anti_drop_sustained`, `anti_drop_loss_pct`, `colo_code`, `colo_location`) for Excel, Google Sheets, or data pipelines. |
 | **`tcp_alive_with_port.txt`** | 🔌 Socket | **TCP Pre-Filter Endpoints (`IP:Port`)**: Raw sockets that passed the high-concurrency non-blocking TCP handshake filter. |
 | **`tcp_alive_ips.txt`** | 🌐 IP List | **TCP Pre-Filter Pure IPs**: Deduplicated list of clean IP addresses (without ports) that passed the TCP handshake. |
 | **`by_port/`** | 📁 Directory | **Per-Port Output Directory**: Individual text files grouping working endpoints by specific port (e.g. `clean_ips_port_443.txt`, `clean_ips_port_8443.txt`, `clean_ips_port_2087.txt`). |
@@ -276,13 +281,18 @@ All results, benchmarks, and configuration links are saved to the `results/` fol
 --------------------------------------------------------------------------------
   VLESS Remark : FastServer
   Target Server: my-subdomain.workers.dev:443
-  Protocol     : ws | Security: tls
+  UUID / User  : 11111111...
+  Transport    : ws over tls (SNI: my-subdomain.workers.dev)
+  Ports Scanned: 443, 8443, 2053, 2083, 2087, 2096
+  Workers      : 30 scan / 6 benchmark
+  Timeout      : 3s
+  Post-Scan    : FULL
 
-2. FUNNEL & HEALTH OVERVIEW
+2. STAGE-BY-STAGE FUNNEL STATISTICS
 --------------------------------------------------------------------------------
-  * Total Candidate Endpoints: 1524
-  * TCP Pre-Filter Alive     : 68 (4.46% reachable)
-  * Working Xray Proxies     : 60 (88.24% of alive)
+  * Total candidate targets expanded   : 1524
+  * Stage 1: Fast TCP Pre-filter alive : 68 (saved to tcp_alive_with_port.txt)
+  * Stage 2: Initial Xray scan working : 60 endpoints (saved to clean_ips.txt)
   * Stage 3: Stability & Jitter recheck: 60 endpoints passed
   * Stage 4: Anti-Drop (DPI Endurance) : 58/60 sustained steady flow
   * Stage 5: Speed Benchmarks          : 30 tested (Top DL: 48.50 Mbps | Top UL: 14.20 Mbps)
@@ -302,10 +312,11 @@ Cloud Scanner features an automatic range discovery system:
 ### How to Add a New Provider / Range:
 1. Create a new `.txt` file inside the appropriate directory (`ip-ranges/iran/` or `ip-ranges/international/`). The file name will automatically become the menu item name (e.g., `MyCustomHost.txt`).
 2. Inside the file, add your IP targets, one per line. The following formats are supported:
-   - **CIDR Subnets**: `185.14.160.0/24` or `2606:4700::/32`
-   - **IP Ranges**: `1.1.1.1-1.1.1.50`
+   - **CIDR Subnets**: `185.14.160.0/24`, `104.16.1.0/24:443`, or `2606:4700::/32`
+   - **Wildcard IPv4**: `104.16.1.*` or `104.16.1.*:8443`
+   - **IP Ranges**: `1.1.1.1-1.1.1.50` or `1.1.1.1:443-1.1.1.50:443`
    - **Single IPs**: `104.16.1.1`
-   - **Endpoints with Ports**: `104.16.1.1:443`
+   - **Endpoints with Ports**: `104.16.1.1:443` or `[2606:4700::1]:443`
 3. Save the file. Run `python main.py` and navigate to **Target Source -> ISP range list**. Your new provider will appear instantly!
 
 ### How to Edit or Remove:

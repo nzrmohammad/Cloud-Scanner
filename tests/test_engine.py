@@ -795,6 +795,78 @@ def test_execute_post_scan_full_skips_speed_for_dropped_longevity(monkeypatch, t
     assert len(out) == 2
 
 
+def test_probe_via_proxies_uses_full_scalar_timeout(monkeypatch):
+    """Ensure PySocks/urllib3 receives the full scalar timeout, not a truncated connect tuple."""
+    import requests
+
+    from scanner.engine import _probe_via_proxies
+
+    captured = {}
+
+    class FakeResp:
+        status_code = 204
+        text = ""
+
+    def _spy_get(url, **kw):
+        captured["timeout"] = kw.get("timeout")
+        return FakeResp()
+
+    monkeypatch.setattr(requests, "get", _spy_get)
+    res, err = _probe_via_proxies("1.1.1.1", 443, {"https": "socks5h://127.0.0.1:1080"}, 3, "https://www.gstatic.com/generate_204")
+    assert err == ""
+    assert res is not None and res.ok is True
+    assert captured["timeout"] == 3
+
+
+def test_longevity_test_ip_429_sets_diagnostic_and_backs_off(monkeypatch, tmp_path):
+    import requests
+
+    from scanner.engine import longevity_test_ip
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    base = ScanResult(ip="1.1.1.1", port=443, ok=True)
+    fake_xray = tmp_path / "xray"
+    fake_xray.touch()
+    sleeps = []
+    clock = {"t": 0.0}
+
+    class MockXray:
+        def __init__(self, *args, **kwargs):
+            self.proxies = {"http": "socks5://127.0.0.1:1080", "https": "socks5://127.0.0.1:1080"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class Resp429:
+        status_code = 429
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr("scanner.engine.XrayProcess", MockXray)
+    monkeypatch.setattr("scanner.engine.time.perf_counter", lambda: clock["t"])
+    monkeypatch.setattr(
+        "scanner.engine.time.sleep",
+        lambda dt: (sleeps.append(dt), clock.__setitem__("t", clock["t"] + dt)),
+    )
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: Resp429())
+
+    res = longevity_test_ip(v, base, fake_xray, duration=4, timeout=2)
+    assert res.sustained is False
+    assert res.longevity_loss == 100.0
+    assert "429" in res.error
+    assert sleeps and sleeps[0] >= 2.0
+
+
+
+
 
 
 
