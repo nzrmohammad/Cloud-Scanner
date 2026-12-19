@@ -135,7 +135,7 @@ def _lookup_interval_index(
     return None
 
 
-def _load_local_geoip_dat() -> None:
+def _load_local_geoip_dat(xray_path: Optional[Path] = None) -> None:
     global _LOCAL_GEOIP_LOADED
     global _LOCAL_GEOIP_RANGES, _LOCAL_GEOIP_STARTS, _LOCAL_GEOIP_MAX_ENDS
     global _LOCAL_GEOIP_V6_RANGES, _LOCAL_GEOIP_V6_STARTS, _LOCAL_GEOIP_V6_MAX_ENDS
@@ -145,7 +145,7 @@ def _load_local_geoip_dat() -> None:
     try:
         from scanner.xray import find_asset
 
-        dat_path = find_asset("geoip.dat")
+        dat_path = find_asset("geoip.dat", xray_path)
         if not dat_path or not dat_path.exists():
             _LOCAL_GEOIP_LOADED = True
             return
@@ -250,7 +250,7 @@ def _load_local_geoip_dat() -> None:
         logger.debug("Failed to parse local geoip.dat: %s", exc)
 
 
-def lookup_local_geoip(ip: str) -> Optional[str]:
+def lookup_local_geoip(ip: str, xray_path: Optional[Path] = None) -> Optional[str]:
     """Look up country code for an IPv4 or IPv6 address from local geoip.dat."""
     try:
         ip_obj = ipaddress.ip_address(ip.strip())
@@ -258,7 +258,7 @@ def lookup_local_geoip(ip: str) -> Optional[str]:
         return None
 
     with _CACHE_LOCK:
-        _load_local_geoip_dat()
+        _load_local_geoip_dat(xray_path=xray_path)
         ip_int = int(ip_obj)
         if ip_obj.version == 4:
             return _lookup_interval_index(ip_int, _LOCAL_GEOIP_RANGES, _LOCAL_GEOIP_STARTS, _LOCAL_GEOIP_MAX_ENDS)
@@ -272,11 +272,14 @@ def _load_cache() -> None:
     try:
         if _GEOIP_CACHE_FILE.exists():
             data = json.loads(_GEOIP_CACHE_FILE.read_text(encoding="utf-8"))
-            now = time.time()
-            for ip, val in data.items():
-                if isinstance(val, dict) and (now - val.get("ts", 0)) < _CACHE_TTL_SECONDS:
-                    _GEOIP_CACHE[ip] = (val.get("country"), val.get("city"), val.get("org"))
-                    _GEOIP_CACHE_TS[ip] = float(val.get("ts", now))
+            if isinstance(data, dict):
+                now = time.time()
+                for ip, val in data.items():
+                    if isinstance(val, dict) and (now - val.get("ts", 0)) < _CACHE_TTL_SECONDS:
+                        _GEOIP_CACHE[ip] = (val.get("country"), val.get("city"), val.get("org"))
+                        _GEOIP_CACHE_TS[ip] = float(val.get("ts", now))
+            else:
+                logger.warning("Ignoring malformed geoip cache (expected JSON object): %s", _GEOIP_CACHE_FILE)
     except Exception as exc:
         logger.debug("Failed to load geoip cache: %s", exc)
     _CACHE_LOADED = True
@@ -288,7 +291,7 @@ def _flush_cache() -> None:
         _GEOIP_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         now = time.time()
         data: Dict[str, Dict[str, Any]] = {}
-        if _GEOIP_CACHE_FILE.exists():
+        if not _CACHE_LOADED and _GEOIP_CACHE_FILE.exists():
             try:
                 existing = json.loads(_GEOIP_CACHE_FILE.read_text(encoding="utf-8"))
                 if isinstance(existing, dict):
@@ -306,7 +309,7 @@ def _flush_cache() -> None:
             }
         tmp = _GEOIP_CACHE_FILE.with_name(f"{_GEOIP_CACHE_FILE.name}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp")
         try:
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
             tmp.replace(_GEOIP_CACHE_FILE)
         finally:
             try:
@@ -420,6 +423,7 @@ def resolve_ip_location(
     timeout: float = 4.0,
     save_immediately: bool = True,
     session: Optional[Any] = None,
+    xray_path: Optional[Path] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
     Resolve the physical / ISP geographic location of an IP address.
@@ -436,7 +440,7 @@ def resolve_ip_location(
     org: Optional[str] = None
 
     # Fast local DB check for Cloudflare Anycast before hitting external HTTP APIs
-    local_cc = lookup_local_geoip(ip)
+    local_cc = lookup_local_geoip(ip, xray_path=xray_path)
     if local_cc == "CLOUDFLARE":
         country, city, org = "US", "Anycast", "Cloudflare, Inc."
         logger.debug("Resolved %s as Cloudflare Anycast from local geoip.dat", ip)
@@ -499,6 +503,7 @@ def enrich_results_with_geoip(
     results: List[ScanResult],
     workers: int = 10,
     timeout: float = 2.5,
+    xray_path: Optional[Path] = None,
 ) -> None:
     """Concurrently resolve IP physical location for working results."""
     targets = [r for r in results if r.ok and not r.ip_country]
@@ -512,24 +517,35 @@ def enrich_results_with_geoip(
     ip_to_geo: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
 
     thread_local = threading.local()
+    sessions_lock = threading.Lock()
+    created_sessions: List[Any] = []
 
     def _resolve_one(ip: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         sess = getattr(thread_local, "session", None)
         if sess is None and requests is not None:
             sess = requests.Session()
             thread_local.session = sess
-        return resolve_ip_location(ip, timeout=timeout, save_immediately=False, session=sess)
+            with sessions_lock:
+                created_sessions.append(sess)
+        return resolve_ip_location(ip, timeout=timeout, save_immediately=False, session=sess, xray_path=xray_path)
 
     worker_count = min(workers, max(1, len(unique_ips)))
-    with ThreadPoolExecutor(max_workers=worker_count) as ex:
-        futures = {ex.submit(_resolve_one, ip): ip for ip in unique_ips}
-        for fut in as_completed(futures):
-            ip = futures[fut]
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as ex:
+            futures = {ex.submit(_resolve_one, ip): ip for ip in unique_ips}
+            for fut in as_completed(futures):
+                ip = futures[fut]
+                try:
+                    ip_to_geo[ip] = fut.result()
+                except Exception as exc:
+                    logger.debug("enrich_results_with_geoip worker failed for %s: %s", ip, exc)
+                    ip_to_geo[ip] = (None, None, None)
+    finally:
+        for sess in created_sessions:
             try:
-                ip_to_geo[ip] = fut.result()
+                sess.close()
             except Exception as exc:
-                logger.debug("enrich_results_with_geoip worker failed for %s: %s", ip, exc)
-                ip_to_geo[ip] = (None, None, None)
+                logger.debug("Closing GeoIP session failed: %s", exc)
 
     with _CACHE_LOCK:
         _flush_cache()

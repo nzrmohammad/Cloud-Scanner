@@ -93,11 +93,12 @@ class ConfigManager:
         except Exception as exc:
             logger.warning("Failed to write default config to %s: %s", self.config_path, exc)
 
-    def load_settings(self) -> AppSettings:
+    def load_settings(self, auto_create: bool = True) -> AppSettings:
         """Load and parse application settings from config.txt."""
         settings = AppSettings()
         if not self.config_path.exists():
-            self.generate_default_config()
+            if auto_create:
+                self.generate_default_config()
             return settings
 
         try:
@@ -134,6 +135,8 @@ class ConfigManager:
                                         parsed_ports.append(port_int)
                             if parsed_ports:
                                 settings.ports = parsed_ports
+                            else:
+                                logger.warning("Ignoring invalid ports setting %r in %s; keeping defaults.", val, self.config_path)
                     elif key in ("workers", "concurrency"):
                         parsed_int = _parse_bounded_int(key, val, 1, 100)
                         if parsed_int is not None:

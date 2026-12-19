@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import random
 import socket
@@ -159,13 +160,14 @@ def fast_tcp_filter(
     if total == 0:
         return []
 
-    # Cap concurrent TCP handshakes on Windows to avoid WSAENOBUFS / ephemeral port exhaustion
+    # Cap concurrent TCP handshakes to avoid ephemeral port exhaustion while keeping pre-filter fast
     if os.name == "nt":
-        max_w = min(max(workers, 20), total, 30)
+        max_w = min(max(workers * 4, 60), total, 150)
+        linger_bytes = struct.pack("HH", 1, 0)
     else:
-        max_w = min(max(workers * 2, 60), total, 100)
+        max_w = min(max(workers * 4, 80), total, 200)
+        linger_bytes = struct.pack("ii", 1, 0)
     alive: List[Tuple[str, int]] = []
-    linger_bytes = struct.pack("ii", 1, 0)
 
     async def _probe_all() -> List[Tuple[str, int]]:
         loop = asyncio.get_running_loop()
@@ -266,7 +268,8 @@ def _probe_via_proxies(
     if requests is None:
         return ScanResult(ip=ip, port=port, ok=False, error="Python package requests[socks] is not installed"), ""
     start = time.perf_counter()
-    r = requests.get(url, proxies=proxies, timeout=timeout, headers={"User-Agent": APP_HEADER})
+    req_timeout = (min(1.5, float(timeout)), float(timeout))
+    r = requests.get(url, proxies=proxies, timeout=req_timeout, headers={"User-Agent": APP_HEADER})
     latency = (time.perf_counter() - start) * 1000
     if 200 <= r.status_code < 400:
         colo = parse_cf_colo(r.text[:500]) if (r.text and "colo=" in r.text[:500]) else None
@@ -363,7 +366,10 @@ def _run_upload_probe(
     )
     up_elapsed = time.perf_counter() - up_start
     if 200 <= up_r.status_code < 400 and up_elapsed > 0.02 and size_bytes > 0:
-        effective = up_elapsed - rtt_sec if (rtt_sec > 0 and up_elapsed > rtt_sec + 0.02) else up_elapsed
+        if rtt_sec > 0 and up_elapsed > rtt_sec * 1.25 and (up_elapsed - rtt_sec) >= 0.05:
+            effective = up_elapsed - rtt_sec
+        else:
+            effective = up_elapsed
         effective = max(0.04, effective)
         mbps = (size_bytes * 8) / (effective * 1_000_000)
         return round(mbps, 2), size_bytes, round(effective, 3), ""
@@ -410,9 +416,10 @@ def speed_test_ip(
 
                     try:
                         w_req_start = time.perf_counter()
+                        warmup_deadline = w_req_start + min(3.0, float(timeout))
                         with session.get(
                             warmup_url,
-                            timeout=min(4.0, float(timeout)),
+                            timeout=min(3.0, float(timeout)),
                             stream=True,
                             headers={"User-Agent": APP_HEADER},
                         ) as w:
@@ -428,22 +435,28 @@ def speed_test_ip(
                                     if not chunk:
                                         break
                                     w_downloaded += len(chunk)
+                                    if w_downloaded >= 64 * 1024 and time.perf_counter() >= warmup_deadline:
+                                        break
                                 w_elapsed = time.perf_counter() - w_transfer_start
                                 if w_elapsed > 0.005 and w_downloaded > 0:
                                     preliminary_mbps = (w_downloaded * 8) / (w_elapsed * 1_000_000)
                     except Exception as exc:
                         logger.debug("Warmup error for %s: %s", out.endpoint, exc)
 
+                    num_bursts = 3 if speed_duration >= 4 else 2
+                    per_burst_duration = max(1.5, float(speed_duration) / float(num_bursts)) if speed_duration > 0 else float(timeout)
+                    per_burst_timeout = min(float(timeout), max(2.5, per_burst_duration + 2.0))
+
                     target_bytes = speed_bytes
                     if preliminary_mbps is not None:
                         if preliminary_mbps < 20.0:
                             target_bytes = min(speed_bytes, mb_to_bytes(2))
                         elif preliminary_mbps > 100.0:
-                            target_bytes = max(speed_bytes, mb_to_bytes(20))
-
-                    num_bursts = 3 if speed_duration >= 4 else 2
-                    per_burst_duration = max(1.5, float(speed_duration) / float(num_bursts)) if speed_duration > 0 else float(timeout)
-                    per_burst_timeout = min(float(timeout), max(2.5, per_burst_duration + 2.0))
+                            target_bytes = max(speed_bytes, mb_to_bytes(10))
+                        if preliminary_mbps > 0:
+                            est_bytes = int((preliminary_mbps * 1_000_000 / 8) * per_burst_duration * 1.1)
+                            min_floor = min(speed_bytes, mb_to_bytes(1))
+                            target_bytes = max(min_floor, min(target_bytes, max(min_floor, est_bytes)))
 
                     burst_speeds: List[float] = []
                     total_downloaded = 0
@@ -507,7 +520,8 @@ def speed_test_ip(
                         out.speed_error = "Insufficient data received"
 
                 # 2. Upload Speed Test (Zero-RAM streaming payload & RTT compensation)
-                if test_upload and upload_bytes > 0 and not (abort_event is not None and abort_event.is_set()):
+                download_failed = speed_bytes > 0 and out.speed_mbps is None
+                if test_upload and upload_bytes > 0 and not download_failed and not (abort_event is not None and abort_event.is_set()):
                     target_up_bytes = upload_bytes
                     if preliminary_mbps is not None:
                         if preliminary_mbps < 5.0:
@@ -694,10 +708,11 @@ def retest_ip_latency(
             session = requests.Session()
             session.proxies = xp.proxies
             # Warm-up probe to establish TCP connection & TLS handshake so samples measure steady-state latency/jitter
-            try:
-                session.get(url, timeout=timeout, headers={"User-Agent": APP_HEADER})
-            except Exception as warmup_exc:
-                logger.debug("Warm-up ping failed for %s:%d: %s", ip, port, warmup_exc)
+            if not (abort_event is not None and abort_event.is_set()):
+                try:
+                    session.get(url, timeout=timeout, headers={"User-Agent": APP_HEADER})
+                except Exception as warmup_exc:
+                    logger.debug("Warm-up ping failed for %s:%d: %s", ip, port, warmup_exc)
             try:
                 for i in range(sample_count):
                     if abort_event is not None and abort_event.is_set():
@@ -827,17 +842,17 @@ def longevity_test_ip(
                     break
 
                 cur_timeout = min(req_timeout, max(1.5, rem))
-                stall_start = time.perf_counter()
+                last_chunk_time = time.perf_counter()
                 try:
                     with requests.get(
                         effective_stream_url,
                         proxies=xp.proxies,
                         timeout=cur_timeout,
                         stream=True,
-                        headers={"User-Agent": APP_HEADER},
+                        headers={"User-Agent": APP_HEADER, "Connection": "keep-alive"},
                     ) as r:
                         if not (200 <= r.status_code < 400):
-                            stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - stall_start))
+                            stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - last_chunk_time))
                             logger.debug("Longevity HTTP status %d for %s", r.status_code, out.endpoint)
                             time.sleep(min(0.2, rem))
                             continue
@@ -854,18 +869,19 @@ def longevity_test_ip(
                             if chunk:
                                 chunk_read = True
                                 total_bytes += len(chunk)
+                                last_chunk_time = time.perf_counter()
                             if time.perf_counter() >= end_time:
                                 break
 
                         if not chunk_read and not aborted:
-                            stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - stall_start))
+                            stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - last_chunk_time))
                             time.sleep(min(0.2, rem))
 
                 except (requests.exceptions.ReadTimeout, TimeoutError) as exc:
                     if abort_event is not None and abort_event.is_set():
                         aborted = True
                         break
-                    stall_duration += min(cur_timeout, max(1.0, time.perf_counter() - stall_start))
+                    stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - last_chunk_time))
                     logger.debug("Longevity soft-stall (ReadTimeout) for %s: %s", out.endpoint, exc)
                     time.sleep(min(0.2, rem))
 
@@ -873,7 +889,7 @@ def longevity_test_ip(
                     if abort_event is not None and abort_event.is_set():
                         aborted = True
                         break
-                    stall_duration += min(cur_timeout, max(1.0, time.perf_counter() - stall_start))
+                    stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - last_chunk_time))
                     logger.debug("Longevity hard-drop (ConnectionReset/RST) for %s: %s", out.endpoint, exc)
                     time.sleep(min(0.2, rem))
 
@@ -881,7 +897,7 @@ def longevity_test_ip(
                     if abort_event is not None and abort_event.is_set():
                         aborted = True
                         break
-                    stall_duration += min(cur_timeout, max(1.0, time.perf_counter() - stall_start))
+                    stall_duration += min(cur_timeout, max(0.5, time.perf_counter() - last_chunk_time))
                     logger.debug("Longevity stream failure for %s: %s", out.endpoint, exc)
                     time.sleep(min(0.2, rem))
 
@@ -971,10 +987,28 @@ def run_latency_scan(
     results: List[ScanResult] = []
     total = len(target_pairs)
     done = 0
+    results_lock = threading.Lock()
     batch_size = min(max(concurrency, 10), 20)
+    chunks = [target_pairs[i : i + batch_size] for i in range(0, total, batch_size)]
+    num_parallel_batches = min(len(chunks), max(1, math.ceil(concurrency / batch_size)))
+    per_batch_workers = max(1, concurrency // num_parallel_batches)
+    fatal_error: List[str] = []
 
-    for i in range(0, total, batch_size):
-        chunk = target_pairs[i : i + batch_size]
+    def _record_result(res: ScanResult) -> None:
+        nonlocal done
+        with results_lock:
+            results.append(res)
+            done += 1
+            cur_done = done
+        if on_result:
+            try:
+                on_result(res, cur_done, total)
+            except Exception as cb_exc:
+                logger.debug("on_result callback error in scan: %s", cb_exc)
+
+    def _run_chunk(chunk: List[Tuple[str, int]]) -> None:
+        if ev.is_set():
+            return
         try:
             with BatchXrayProcess(
                 xray, v, chunk, loglevel=loglevel, ready_timeout=min(4.0, float(timeout) + 2.0)
@@ -995,71 +1029,110 @@ def run_latency_scan(
                         logger.debug("Batch probe failed for %s:%d: %s", ip, port, exc)
                         return ScanResult(ip=ip, port=port, ok=False, error=str(exc).split("\n", 1)[0][:160])
 
-                ex = DaemonThreadPoolExecutor(max_workers=min(concurrency, len(chunk)))
+                ex = DaemonThreadPoolExecutor(max_workers=min(per_batch_workers, len(chunk)))
                 futures = {}
                 try:
                     futures = {ex.submit(_probe_batch_item, pair): pair for pair in chunk}
                     for fut in as_completed(futures):
+                        pair = futures[fut]
                         try:
                             res = fut.result()
                         except Exception as exc:
-                            logger.error("Unhandled batch scan error: %s", exc, exc_info=True)
-                            continue
-                        results.append(res)
-                        done += 1
-                        if on_result:
-                            try:
-                                on_result(res, done, total)
-                            except Exception as cb_exc:
-                                logger.debug("on_result callback error in scan: %s", cb_exc)
-                except KeyboardInterrupt as exc:
+                            logger.error("Unhandled batch scan error for %s: %s", pair, exc, exc_info=True)
+                            res = ScanResult(ip=pair[0], port=pair[1], ok=False, error=str(exc).split("\n", 1)[0][:160])
+                        _record_result(res)
+                except KeyboardInterrupt:
                     ev.set()
                     for fut in futures:
                         fut.cancel()
                     terminate_active_xray_processes()
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    raise ScanInterrupted(results, "scan") from exc
+                    raise
                 finally:
                     ex.shutdown(wait=False, cancel_futures=True)
-        except ScanInterrupted:
-            raise
-        except KeyboardInterrupt as exc:
+        except KeyboardInterrupt:
             ev.set()
             terminate_active_xray_processes()
-            raise ScanInterrupted(results, "scan") from exc
+            raise
         except Exception as exc:
             if isinstance(exc, XrayStartupError) and not exc.transient:
                 logger.error("Fatal Xray startup error, aborting remaining scan chunks: %s", exc)
                 err_msg = str(exc).split("\n", 1)[0][:160]
-                for ep_ip, ep_port in target_pairs[i:]:
-                    res = ScanResult(ip=ep_ip, port=ep_port, ok=False, error=err_msg)
-                    results.append(res)
-                    done += 1
-                    if on_result:
-                        try:
-                            on_result(res, done, total)
-                        except Exception as cb_exc:
-                            logger.debug("on_result callback error in fatal scan abort: %s", cb_exc)
-                break
+                with results_lock:
+                    if not fatal_error:
+                        fatal_error.append(err_msg)
+                ev.set()
+                return
             logger.debug("BatchXrayProcess failed for scan chunk (%s), falling back to individual test_ip", exc)
-            try:
-                def _on_chunk_result(r: ScanResult, _d: int, _t: int, base_done: int = done) -> None:
-                    if on_result:
-                        on_result(r, base_done + _d, total)
 
-                chunk_res = _run_concurrent_tasks(
+            def _on_chunk_result(r: ScanResult, _d: int, _t: int) -> None:
+                nonlocal done
+                with results_lock:
+                    results.append(r)
+                    done += 1
+                    cur_done = done
+                if on_result:
+                    try:
+                        on_result(r, cur_done, total)
+                    except Exception as cb_exc:
+                        logger.debug("on_result callback error in scan fallback: %s", cb_exc)
+
+            with results_lock:
+                prior_snapshot = list(results)
+            try:
+                _run_concurrent_tasks(
                     chunk,
                     lambda p: test_ip(v, p[0], p[1], xray, timeout, tries, url, loglevel, abort_event=ev),
-                    min(concurrency, len(chunk)),
+                    min(per_batch_workers, len(chunk)),
                     "scan",
-                    on_result=_on_chunk_result if on_result else None,
+                    on_result=_on_chunk_result,
                     abort_event=ev,
-                    prior_results=results,
+                    prior_results=prior_snapshot,
                 )
-                results.extend(chunk_res)
-                done += len(chunk_res)
-            except ScanInterrupted:
-                raise
+            except ScanInterrupted as interrupted:
+                raise ScanInterrupted(interrupted.results, "scan") from interrupted
+
+    try:
+        if num_parallel_batches == 1:
+            for chunk in chunks:
+                if fatal_error or ev.is_set():
+                    break
+                _run_chunk(chunk)
+        else:
+            batch_ex = DaemonThreadPoolExecutor(max_workers=num_parallel_batches)
+            batch_futs = {}
+            try:
+                batch_futs = {batch_ex.submit(_run_chunk, chunk): chunk for chunk in chunks}
+                for bf in as_completed(batch_futs):
+                    bf.result()
+            except KeyboardInterrupt as exc:
+                ev.set()
+                for bf in batch_futs:
+                    bf.cancel()
+                terminate_active_xray_processes()
+                batch_ex.shutdown(wait=False, cancel_futures=True)
+                with results_lock:
+                    partial = list(results)
+                raise ScanInterrupted(partial, "scan") from exc
+            finally:
+                batch_ex.shutdown(wait=False, cancel_futures=True)
+    except ScanInterrupted:
+        ev.set()
+        terminate_active_xray_processes()
+        raise
+    except KeyboardInterrupt as exc:
+        ev.set()
+        terminate_active_xray_processes()
+        with results_lock:
+            partial = list(results)
+        raise ScanInterrupted(partial, "scan") from exc
+
+    if fatal_error:
+        err_msg = fatal_error[0]
+        with results_lock:
+            seen_pairs = {(r.ip, r.port) for r in results}
+        for ep_ip, ep_port in target_pairs:
+            if (ep_ip, ep_port) not in seen_pairs:
+                _record_result(ScanResult(ip=ep_ip, port=ep_port, ok=False, error=err_msg))
 
     return results
 
@@ -1105,11 +1178,15 @@ def run_scan(
     if not target_pairs:
         return []
 
+    if len(target_pairs) > 1:
+        target_pairs = list(target_pairs)
+        random.shuffle(target_pairs)
+
     if use_tcp_prefilter and len(target_pairs) > 1:
         if on_stage:
             on_stage("Fast TCP Pre-filter", f"Testing TCP connectivity on {len(target_pairs)} candidate endpoints...", "cyan")
-        tcp_workers = min(30, max(10, concurrency))
-        tcp_timeout = min(1.5, float(timeout))
+        tcp_workers = max(20, concurrency * 3)
+        tcp_timeout = min(1.0, float(timeout))
         if make_tcp_reporter:
             with make_tcp_reporter(len(target_pairs)) as ui_tcp_cb:
                 def _combined_tcp_cb(done: int, total_items: int, alive_count: int) -> None:
@@ -1204,7 +1281,7 @@ def enrich_results_with_colo(
     timeout: int = 3,
 ) -> None:
     """Concurrently resolve Cloudflare edge colo airport code using BatchXrayProcess."""
-    enrich_results_with_geoip(results, workers=workers, timeout=timeout)
+    enrich_results_with_geoip(results, workers=workers, timeout=timeout, xray_path=xray)
     targets = [r for r in results if r.ok and not r.colo]
     if not targets or requests is None:
         return
@@ -1408,15 +1485,23 @@ def execute_configured_post_scan_tests(
                 partial = interrupted.results if interrupted.results else ranked_survivors
                 return _save_stage_output(partial, output_dir, "clean_ips_full_interrupted", v)
 
-        try:
-            tested = run_speed_stage(
-                v, ranked_survivors, xray, settings.speed_workers, settings.speed_duration,
-                settings.timeout, settings.download_mb, settings.upload_mb,
-                on_stage=on_stage, make_reporter=make_reporter,
-            )
-        except ScanInterrupted as interrupted:
-            partial = interrupted.results if interrupted.results else ranked_survivors
-            return _save_stage_output(partial, output_dir, "clean_ips_full_interrupted", v, include_speed_errors=True)
+        speed_candidates = [r for r in ranked_survivors if r.sustained is not False]
+        dropped_candidates = [r for r in ranked_survivors if r.sustained is False]
+        if speed_candidates:
+            try:
+                tested = run_speed_stage(
+                    v, speed_candidates, xray, settings.speed_workers, settings.speed_duration,
+                    settings.timeout, settings.download_mb, settings.upload_mb,
+                    on_stage=on_stage, make_reporter=make_reporter,
+                )
+            except ScanInterrupted as interrupted:
+                partial = interrupted.results if interrupted.results else speed_candidates
+                return _save_stage_output(partial + dropped_candidates, output_dir, "clean_ips_full_interrupted", v, include_speed_errors=True)
+            tested = tested + dropped_candidates
+        else:
+            if on_message:
+                on_message("All endpoints failed Anti-Drop; skipping speed benchmark.", "yellow")
+            tested = ranked_survivors
 
         enrich_results_with_colo(v, tested, xray, workers=settings.speed_workers, timeout=settings.timeout)
         tested = sorted(tested, key=full_sort_key)

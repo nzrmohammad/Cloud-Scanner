@@ -29,6 +29,16 @@ def clean_target_token(item: str) -> str:
         if marker in item:
             item = item.split(marker, 1)[0].strip()
     item = re.sub(r"\s*-\s*", "-", item)
+    # Preserve IPv4 trailing wildcard notation like 104.16.1.* or 104.16.*.* (with optional :port)
+    m_wild = re.match(r"^(\d{1,3}(?:\.\d{1,3}){0,2})((?:\.\*){1,3})(:\d{1,5})?(?:[\s,;].*)?$", item)
+    if m_wild:
+        prefix_octets = m_wild.group(1).split(".")
+        wild_count = m_wild.group(2).count("*")
+        if len(prefix_octets) + wild_count == 4:
+            padded = prefix_octets + ["0"] * wild_count
+            cidr_bits = len(prefix_octets) * 8
+            port_suffix = m_wild.group(3) or ""
+            return f"{'.'.join(padded)}/{cidr_bits}{port_suffix}"
     item = item.replace("*", " ")
     parts = re.split(r"[\s,;]+", item)
     return parts[0].strip() if parts else ""
@@ -149,22 +159,48 @@ def _fetch_asn_prefixes(token: str) -> List[str]:
 
 
 def _parse_single_target_source(token: str) -> Optional[TargetSource]:
-    """Parse a single CIDR, range (A.B.C.D-W.X.Y.Z or A.B.C.D-E), or IP[:port] into a TargetSource."""
+    """Parse a single CIDR[:port], range (A.B.C.D[:port]-W.X.Y.Z[:port] or A.B.C.D-E[:port]), or IP[:port]."""
     if "/" in token:
-        net = ipaddress.ip_network(token, strict=False)
+        cidr_token = token
+        cidr_port: Optional[int] = None
+        # Support IPv4 CIDR:port (e.g. 104.16.1.0/24:443) and [IPv6/prefix]:port
+        if token.startswith("[") and "]:" in token:
+            bracket_idx = token.index("]:")
+            cidr_token = token[1:bracket_idx]
+            port_s = token[bracket_idx + 2 :]
+            if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+                raise ValueError(f"Invalid CIDR port: {token}")
+            cidr_port = int(port_s)
+        elif token.count(":") == 1:
+            base, port_s = token.rsplit(":", 1)
+            if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+                raise ValueError(f"Invalid CIDR port: {token}")
+            cidr_token = base
+            cidr_port = int(port_s)
+        net = ipaddress.ip_network(cidr_token, strict=False)
         start, end = _network_host_bounds(net)
-        return TargetSource(start=start, end=end, version=net.version, label=token) if end >= start else None
+        return TargetSource(start=start, end=end, version=net.version, label=token, port=cidr_port) if end >= start else None
 
     if "-" in token:
-        start_s, end_raw = [x.strip() for x in token.split("-", 1)]
+        start_raw, end_raw = [x.strip() for x in token.split("-", 1)]
+        start_s = start_raw
+        start_port: Optional[int] = None
+        if start_raw.count(":") == 1:
+            s_host, s_port = start_raw.rsplit(":", 1)
+            if s_port.isdigit() and 1 <= int(s_port) <= 65535:
+                start_s = s_host
+                start_port = int(s_port)
         start_ip = ipaddress.ip_address(start_s)
-        range_port: Optional[int] = None
+        range_port: Optional[int] = start_port
         end_s = end_raw
         if start_ip.version == 4 and ":" in end_raw:
             end_s, port_s = end_raw.rsplit(":", 1)
             if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
                 raise ValueError(f"Invalid IP range port: {token}")
-            range_port = int(port_s)
+            end_port = int(port_s)
+            if start_port is not None and start_port != end_port:
+                raise ValueError(f"Mismatched ports in IP range: {token}")
+            range_port = end_port
         if end_s.isdigit() and start_ip.version == 4:
             last_octet = int(end_s)
             if not 0 <= last_octet <= 255:
@@ -311,8 +347,9 @@ def _merge_overlapping_sources(sources: List[TargetSource]) -> List[TargetSource
     return merged
 
 
-def _expand_sources_exact(sources: List[TargetSource], max_hosts: Optional[int] = None) -> List[str]:
-    sources = _merge_overlapping_sources(sources)
+def _expand_sources_exact(sources: List[TargetSource], max_hosts: Optional[int] = None, _merged: bool = False) -> List[str]:
+    if not _merged:
+        sources = _merge_overlapping_sources(sources)
     out: List[str] = []
     seen = set()
     for src in sources:
@@ -329,9 +366,10 @@ def _expand_sources_exact(sources: List[TargetSource], max_hosts: Optional[int] 
     return out
 
 
-def _sample_sources_evenly(sources: List[TargetSource], max_hosts: int) -> List[str]:
+def _sample_sources_evenly(sources: List[TargetSource], max_hosts: int, _merged: bool = False) -> List[str]:
     """Sample targets evenly across all selected ranges without enumerating them."""
-    sources = _merge_overlapping_sources(sources)
+    if not _merged:
+        sources = _merge_overlapping_sources(sources)
     if not sources or max_hosts <= 0:
         return []
     totals: Dict[int, int] = {}
@@ -405,7 +443,7 @@ def expand_targets(
     sample_if_too_many: bool = False,
 ) -> List[str]:
     """Parse, expand, and sample IP targets from strings, CIDRs, ranges or file paths."""
-    sources = _target_sources(items)
+    sources = _merge_overlapping_sources(_target_sources(items))
     total = sum(src.size for src in sources)
     limit = None if max_hosts is None or max_hosts <= 0 else int(max_hosts)
     if limit is None:
@@ -414,7 +452,7 @@ def expand_targets(
         v4_total = sum(s.size for s in v4_sources)
         v6_total = sum(s.size for s in v6_sources)
         if v4_total <= SAFE_AUTO_EXPAND_LIMIT and v6_total <= SAFE_IPV6_AUTO_EXPAND_LIMIT:
-            return _expand_sources_exact(sources, None)
+            return _expand_sources_exact(sources, None, _merged=True)
         if not sample_if_too_many:
             raise ValueError(
                 f"Target range is too large ({total} addresses). Specify a positive max_targets or enable sampling."
@@ -422,22 +460,22 @@ def expand_targets(
         out: List[str] = []
         if v4_sources:
             out.extend(
-                _expand_sources_exact(v4_sources, None)
+                _expand_sources_exact(v4_sources, None, _merged=True)
                 if v4_total <= SAFE_AUTO_EXPAND_LIMIT
-                else _sample_sources_evenly(v4_sources, SAFE_AUTO_EXPAND_LIMIT)
+                else _sample_sources_evenly(v4_sources, SAFE_AUTO_EXPAND_LIMIT, _merged=True)
             )
         if v6_sources:
             out.extend(
-                _expand_sources_exact(v6_sources, None)
+                _expand_sources_exact(v6_sources, None, _merged=True)
                 if v6_total <= SAFE_IPV6_AUTO_EXPAND_LIMIT
-                else _sample_sources_evenly(v6_sources, SAFE_IPV6_AUTO_EXPAND_LIMIT)
+                else _sample_sources_evenly(v6_sources, SAFE_IPV6_AUTO_EXPAND_LIMIT, _merged=True)
             )
         return out
     if total <= limit:
-        return _expand_sources_exact(sources, limit)
+        return _expand_sources_exact(sources, limit, _merged=True)
     if not sample_if_too_many:
         raise ValueError(f"Too many targets. Current limit is {limit}.")
-    return _sample_sources_evenly(sources, limit)
+    return _sample_sources_evenly(sources, limit, _merged=True)
 
 
 def count_target_sources(items: Iterable[str]) -> Tuple[int, int]:

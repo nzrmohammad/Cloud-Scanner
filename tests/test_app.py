@@ -293,3 +293,123 @@ def test_show_final_results_speed_stage_excludes_failed_speed_from_working_count
     assert any("Working Endpoints: [bold green]1[/bold green]" in p or "Working Endpoints: 1" in p for p in captured_panels)
     assert any("Failed Endpoints: [bold red]1[/bold red]" in p or "Failed Endpoints: 1" in p for p in captured_panels)
 
+
+def test_run_cli_post_scan_mode_none_skips_longevity(monkeypatch, tmp_path):
+    xray_bin = tmp_path / "xray.exe"
+    xray_bin.write_text("dummy", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    cfg_file = tmp_path / "config.txt"
+    cfg_file.write_text(
+        "vless = vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws#CLI\n"
+        "ports = 443, 8443\n"
+        "post_scan_mode = none\n"
+        "longevity_test = true\n",
+        encoding="utf-8",
+    )
+
+    fake_results = [ScanResult(ip="104.16.1.1", port=443, ok=True, latency_ms=45.0, status_code=204)]
+    longevity_called = {"called": False}
+
+    monkeypatch.setattr("scanner.app._run_scan_with_tracking", lambda **kw: (fake_results, 1))
+    monkeypatch.setattr("scanner.app.enrich_results_with_colo", lambda *a, **kw: None)
+    monkeypatch.setattr("scanner.app.show_final_results", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "scanner.app.run_longevity_stage",
+        lambda *a, **kw: longevity_called.__setitem__("called", True) or fake_results,
+    )
+
+    app = CloudScannerApp(
+        ["-c", str(cfg_file), "-t", "104.16.1.1", "--xray", str(xray_bin), "-o", str(out_dir)]
+    )
+    try:
+        rc = app.run()
+        assert rc == 0
+        assert longevity_called["called"] is False
+    finally:
+        close_logging()
+        set_geoip_cache_dir(app_dir() / "results")
+
+
+def test_run_cli_ports_config_uses_vless_port(monkeypatch, tmp_path):
+    xray_bin = tmp_path / "xray.exe"
+    xray_bin.write_text("dummy", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    cfg_file = tmp_path / "config.txt"
+    cfg_file.write_text(
+        "vless = vless://11111111-2222-3333-4444-555555555555@example.com:2053?security=tls&type=ws#CLI\n"
+        "ports = 443, 8443, 2096\n"
+        "post_scan_mode = none\n",
+        encoding="utf-8",
+    )
+
+    captured_ports = {}
+
+    def _spy_scan(**kw):
+        captured_ports["ports"] = kw.get("ports")
+        return ([ScanResult(ip="104.16.1.1", port=2053, ok=True, latency_ms=45.0, status_code=204)], 1)
+
+    monkeypatch.setattr("scanner.app._run_scan_with_tracking", _spy_scan)
+    monkeypatch.setattr("scanner.app.enrich_results_with_colo", lambda *a, **kw: None)
+    monkeypatch.setattr("scanner.app.show_final_results", lambda *a, **kw: None)
+
+    app = CloudScannerApp(
+        ["-c", str(cfg_file), "-t", "104.16.1.1", "--ports", "config", "--xray", str(xray_bin), "-o", str(out_dir)]
+    )
+    try:
+        rc = app.run()
+        assert rc == 0
+        assert captured_ports["ports"] == [2053]
+    finally:
+        close_logging()
+        set_geoip_cache_dir(app_dir() / "results")
+
+
+def test_run_cli_missing_config_file_does_not_create_file(tmp_path):
+    xray_bin = tmp_path / "xray.exe"
+    xray_bin.write_text("dummy", encoding="utf-8")
+    missing_cfg = tmp_path / "does_not_exist.txt"
+
+    app = CloudScannerApp(
+        ["-c", str(missing_cfg), "-t", "104.16.1.1", "--xray", str(xray_bin)]
+    )
+    rc = app.run()
+    assert rc == 2
+    assert not missing_cfg.exists()
+
+
+def test_show_final_results_upload_only_counts_as_working(tmp_path, monkeypatch):
+    import scanner.ui.screens as screens_mod
+    from scanner.ui.screens import show_final_results
+
+    results = [
+        ScanResult(ip="104.16.1.1", port=443, ok=True, latency_ms=20.0, speed_mbps=None, upload_mbps=12.5, upload_bytes=250000),
+    ]
+    captured_panels = []
+    real_print = screens_mod.console.print if screens_mod.console else print
+
+    def _spy_print(*args, **kwargs):
+        if args and hasattr(args[0], "renderable"):
+            captured_panels.append(str(args[0].renderable))
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr(screens_mod.console, "print", _spy_print)
+    show_final_results(results, tmp_path / "clean_ips_speed_tested.txt", tmp_path / "clean_ips_speed_tested.csv", filename_prefix="clean_ips_speed_tested")
+    assert any("Working Endpoints: [bold green]1[/bold green]" in p or "Working Endpoints: 1" in p for p in captured_panels)
+
+
+def test_http_tls_port_warning():
+    from scanner.app import _http_tls_port_warning
+    from scanner.config import parse_vless
+
+    v_tls = parse_vless("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws#TLS")
+    warn = _http_tls_port_warning(v_tls, [443, 80, 8080])
+    assert warn is not None
+    assert "80" in warn and "8080" in warn and "security=none" in warn
+    assert _http_tls_port_warning(v_tls, [443, 8443]) is None
+
+    v_none = parse_vless("vless://11111111-2222-3333-4444-555555555555@example.com:80?security=none&type=ws#HTTP")
+    assert _http_tls_port_warning(v_none, [80, 8080]) is None
+
+
+
+

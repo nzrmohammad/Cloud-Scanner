@@ -1,7 +1,9 @@
+import errno
 import json
 import os
 import platform
 import re
+import select
 import shutil
 import socket
 import stat
@@ -237,27 +239,60 @@ def release_ports(ports: Iterable[int]) -> None:
 
 
 def wait_ports(ports: List[int], timeout: float, proc: Optional[subprocess.Popen] = None) -> bool:
-    """Wait until all local TCP ports in `ports` accept connections or process exits."""
+    """Wait until all local TCP ports in `ports` accept connections concurrently or process exits."""
     if not ports:
         return True
     deadline = time.monotonic() + timeout
-    pending = list(ports)
+    pending: List[int] = list(ports)
+
     while pending and time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             return False
+
+        sockets_by_port: Dict[int, socket.socket] = {}
         remaining: List[int] = []
-        for p in pending:
-            try:
-                with socket.create_connection(("127.0.0.1", p), timeout=0.2):
-                    continue
-            except OSError:
-                remaining.append(p)
+        try:
+            for p in pending:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setblocking(False)
+                err = s.connect_ex(("127.0.0.1", p))
+                if err == 0:
+                    s.close()
+                elif err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN, 10035, 10036):
+                    sockets_by_port[p] = s
+                else:
+                    s.close()
+                    remaining.append(p)
+
+            if sockets_by_port:
+                rem = max(0.01, min(0.15, deadline - time.monotonic()))
+                try:
+                    _, writable, errored = select.select([], list(sockets_by_port.values()), list(sockets_by_port.values()), rem)
+                except (OSError, ValueError):
+                    writable, errored = [], []
+
+                ready_set = set(writable)
+                err_set = set(errored)
+                for p, s in sockets_by_port.items():
+                    if s in ready_set and s not in err_set:
+                        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                            continue
+                    remaining.append(p)
+        finally:
+            for s in sockets_by_port.values():
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
         if not remaining:
             if proc is not None and proc.poll() is not None:
                 return False
             return True
         pending = remaining
-        time.sleep(0.03)
+        sleep_rem = deadline - time.monotonic()
+        if sleep_rem > 0:
+            time.sleep(min(0.02, sleep_rem))
     return False
 
 
@@ -630,8 +665,9 @@ def vless_to_xray_outbound(v: VlessConfig, server_ip: str, port: Optional[int] =
         outbound["streamSettings"][tls_key] = {
             "serverName": sni,
             "fingerprint": fp,
-            "allowInsecure": allow_insecure,
         }
+        if security == "tls":
+            outbound["streamSettings"][tls_key]["allowInsecure"] = allow_insecure
         if alpn:
             outbound["streamSettings"][tls_key]["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
         if security == "reality":
@@ -812,7 +848,7 @@ class _BaseXrayProcess:
                     is_bind_conflict = _is_port_bind_error(detail)
                     if is_bind_conflict and attempt == 0:
                         logger.debug("Transient SOCKS port-bind collision for Xray, retrying with fresh port(s): %s", detail)
-                        self.close()
+                        self._cleanup_runtime()
                         self._reallocate_ports()
                         continue
                     msg = f"Xray exited early (code {rc}): {detail}" if detail else f"Xray exited early (code {rc})"
@@ -827,10 +863,8 @@ class _BaseXrayProcess:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
-    def close(self) -> None:
-        """Safely terminate subprocess and remove temporary configuration directory."""
-        if not hasattr(self, "_lock"):
-            return
+    def _cleanup_runtime(self) -> None:
+        """Stop subprocess and remove temp directory without releasing reserved ports."""
         with self._lock:
             with _ACTIVE_PROC_LOCK:
                 _ACTIVE_PROCESSES.discard(self)
@@ -858,10 +892,15 @@ class _BaseXrayProcess:
                 except Exception as exc:
                     logger.debug("Temp directory cleanup failed: %s", exc)
 
-            try:
-                release_ports(self._ready_ports())
-            except Exception as exc:
-                logger.debug("Port release failed: %s", exc)
+    def close(self) -> None:
+        """Safely terminate subprocess, remove temporary directory, and release reserved ports."""
+        if not hasattr(self, "_lock"):
+            return
+        self._cleanup_runtime()
+        try:
+            release_ports(self._ready_ports())
+        except Exception as exc:
+            logger.debug("Port release failed: %s", exc)
 
     def __del__(self) -> None:
         try:
@@ -1047,6 +1086,7 @@ class BatchXrayProcess(_BaseXrayProcess):
         self.endpoints = endpoints
         self.loglevel = loglevel
         self.endpoint_ports: List[Tuple[str, int, int]] = []
+        self._proxy_map: Dict[Tuple[str, int], Dict[str, str]] = {}
         self._reallocate_ports()
 
     def _build_config(self) -> Dict[str, Any]:
@@ -1068,6 +1108,10 @@ class BatchXrayProcess(_BaseXrayProcess):
             if len(allocated) != len(self.endpoints):
                 raise RuntimeError(f"Requested {len(self.endpoints)} ports, got {len(allocated)}")
             self.endpoint_ports = [(ip, p, sp) for (ip, p), sp in zip(self.endpoints, allocated, strict=True)]
+            self._proxy_map = {
+                (ip, p): {"http": f"socks5h://127.0.0.1:{sp}", "https": f"socks5h://127.0.0.1:{sp}"}
+                for ip, p, sp in self.endpoint_ports
+            }
             release_ports(old_ports)
         except Exception:
             if allocated:
@@ -1075,9 +1119,5 @@ class BatchXrayProcess(_BaseXrayProcess):
             raise
 
     def get_proxies_for_endpoint(self, ip: str, port: int) -> Optional[Dict[str, str]]:
-        for ep_ip, ep_port, socks_port in self.endpoint_ports:
-            if ep_ip == ip and ep_port == port:
-                url = f"socks5h://127.0.0.1:{socks_port}"
-                return {"http": url, "https": url}
-        return None
+        return self._proxy_map.get((ip, port))
 

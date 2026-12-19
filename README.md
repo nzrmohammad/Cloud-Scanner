@@ -259,7 +259,7 @@ All results, benchmarks, and configuration links are saved to the `results/` fol
 
 #### 1. Full-Tested Endpoints (`clean_ips_full_tested.txt`)
 ```text
-# Cloud Scanner v0.4.0 - Full Tested Clean Endpoints
+# Cloud Scanner v0.5.0 - Full Tested Clean Endpoints
 # Generated: 2026-10-16 18:00:00
 104.16.1.1:443 | down: 45.20 Mbps | up: 12.30 Mbps | latency: 42.0 ms | jitter: 4.1 ms | loss: 0% | anti-drop: Pass | loc: [US] Anycast | colo: [TR] IST (Istanbul)
 46.38.148.65:2087 | down: 9.90 Mbps | up: 3.20 Mbps | latency: 117.0 ms | jitter: 8.5 ms | loss: 0% | anti-drop: Pass | loc: [IR] Tehran | colo: [NL] AMS (Amsterdam)
@@ -268,7 +268,7 @@ All results, benchmarks, and configuration links are saved to the `results/` fol
 #### 2. Comprehensive Scan Summary (`scan_summary_report.txt`)
 ```text
 ================================================================================
-  CLOUD SCANNER 0.4.0 - COMPREHENSIVE SCAN SUMMARY REPORT
+  CLOUD SCANNER 0.5.0 - COMPREHENSIVE SCAN SUMMARY REPORT
   Generated at: 2026-10-16 18:00:00  |  Telegram: @Nzrmohammad
 ================================================================================
 

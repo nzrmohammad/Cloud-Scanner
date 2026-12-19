@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Cloud Scanner v0.4.0
+title Cloud Scanner v0.5.0
 
 echo ==============================================================
 echo        Cloud Scanner - Starting environment...
@@ -20,10 +20,16 @@ if exist "venv\Scripts\python.exe" (
 )
 
 :: Install/verify dependencies only when missing
-"%PY_CMD%" -c "import rich, requests" >nul 2>nul
+"%PY_CMD%" -c "import rich, requests, socks" >nul 2>nul
 if errorlevel 1 (
     echo [INFO] Installing required dependencies...
     "%PY_CMD%" -m pip install -q -r requirements.txt
+    if errorlevel 1 (
+        echo [ERROR] Failed to install required dependencies. Check your internet connection or run:
+        echo         "%PY_CMD%" -m pip install -r requirements.txt
+        pause
+        exit /b 1
+    )
 )
 
 :: Check if Xray Core exists

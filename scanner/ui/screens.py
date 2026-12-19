@@ -292,7 +292,8 @@ def show_config_summary(v: VlessConfig) -> None:
         table.add_row("Remark", v.remark or "(empty)")
         table.add_row("Host / Server", v.host)
         table.add_row("Port", str(v.port))
-        table.add_row("UUID", v.uuid)
+        masked_uuid = (v.uuid[:8] + "...") if len(v.uuid) > 8 else "***"
+        table.add_row("UUID", masked_uuid)
         table.add_row("Network / Type", q.get("type") or q.get("network") or "tcp")
         table.add_row("Security", q.get("security", "none"))
         table.add_row("SNI", q.get("sni") or q.get("servername") or "(none)")
@@ -546,8 +547,13 @@ def show_final_results(
     is_speed_stage = is_speed or is_full
 
     if is_speed_stage:
-        working_pool = [r for r in results if r.ok and r.speed_mbps is not None and r.speed_mbps > 0]
-        failed = len([r for r in results if not r.ok or r.speed_mbps is None or r.speed_mbps <= 0])
+        def _has_speed_ok(r: ScanResult) -> bool:
+            return r.ok and (
+                (r.speed_mbps is not None and r.speed_mbps > 0)
+                or (r.upload_mbps is not None and r.upload_mbps > 0)
+            )
+        working_pool = [r for r in results if _has_speed_ok(r)]
+        failed = len([r for r in results if not _has_speed_ok(r)])
     else:
         working_pool = [r for r in results if r.ok]
         failed = len([r for r in results if not r.ok])
@@ -785,12 +791,12 @@ def handle_post_scan_testing_tui(
         return working_results, output_dir / "clean_ips.txt", output_dir / "clean_ips.csv", "clean_ips"
 
     cfg = settings or AppSettings()
-    def_samples = max(2, min(20, cfg.ping_samples))
-    def_longevity = max(0, min(60, cfg.longevity_duration if cfg.longevity_test else 0))
-    def_dl = max(0, min(100, cfg.download_mb))
-    def_ul = max(0, min(50, cfg.upload_mb))
-    def_speed_dur = max(1, min(60, cfg.speed_duration))
-    def_workers = max(1, min(30, cfg.speed_workers or min(concurrency, 5)))
+    def_samples = max(2, min(50, cfg.ping_samples))
+    def_longevity = max(0, min(600, cfg.longevity_duration if cfg.longevity_test else 0))
+    def_dl = max(0, min(500, cfg.download_mb))
+    def_ul = max(0, min(500, cfg.upload_mb))
+    def_speed_dur = max(1, min(300, cfg.speed_duration))
+    def_workers = max(1, min(50, cfg.speed_workers or min(concurrency, 5)))
     mode_to_idx = {"full": 0, "stability": 1, "longevity": 2, "speed": 3, "none": 4}
     default_menu_idx = mode_to_idx.get(cfg.post_scan_mode, 0)
 
@@ -824,22 +830,22 @@ def handle_post_scan_testing_tui(
         speed_mb, upload_mb, speed_duration = 0, 0, 0
 
         if mode in ("full", "stability"):
-            sample_count = prompt_int_nav("Ping samples per IP for jitter & loss", def_samples, 2, 20, allow_back=True)
+            sample_count = prompt_int_nav("Ping samples per IP for jitter & loss", def_samples, 2, 50, allow_back=True)
         if mode == "full":
             longevity_duration = prompt_int_nav(
-                "Anti-Drop endurance duration (seconds, 0 to skip)", def_longevity, 0, 60, allow_back=True
+                "Anti-Drop endurance duration (seconds, 0 to skip)", def_longevity, 0, 600, allow_back=True
             )
         elif mode == "longevity":
             longevity_duration = prompt_int_nav(
-                "Anti-Drop endurance duration (seconds)", max(5, def_longevity or 30), 5, 60, allow_back=True
+                "Anti-Drop endurance duration (seconds)", max(5, def_longevity or 30), 5, 600, allow_back=True
             )
         if mode in ("full", "speed"):
-            speed_mb = prompt_int_nav("Download size per IP (MB, 0 to skip)", def_dl, 0, 100, allow_back=True)
-            upload_mb = prompt_int_nav("Upload size per IP (MB, 0 to skip)", def_ul, 0, 50, allow_back=True)
-            speed_duration = prompt_int_nav("Speed test duration limit (seconds)", def_speed_dur, 1, 60, allow_back=True)
+            speed_mb = prompt_int_nav("Download size per IP (MB, 0 to skip)", def_dl, 0, 500, allow_back=True)
+            upload_mb = prompt_int_nav("Upload size per IP (MB, 0 to skip)", def_ul, 0, 500, allow_back=True)
+            speed_duration = prompt_int_nav("Speed test duration limit (seconds)", def_speed_dur, 1, 300, allow_back=True)
 
         w_default = min(concurrency, 10) if mode == "stability" and settings is None else def_workers
-        w_max = 50 if mode == "stability" else 30
+        w_max = 50
         workers = prompt_int_nav("Testing workers", max(1, min(w_default, w_max)), 1, w_max, allow_back=True)
     except NavigationBack:
         return working_results, output_dir / "clean_ips.txt", output_dir / "clean_ips.csv", "clean_ips"

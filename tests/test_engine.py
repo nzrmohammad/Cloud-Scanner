@@ -587,5 +587,215 @@ def test_retest_ip_latency_aborted_sets_ok_false(tmp_path, monkeypatch):
     assert out.error == "Aborted"
 
 
+def test_run_upload_probe_high_rtt_does_not_inflate_mbps(monkeypatch):
+    """On high-RTT links where total elapsed is close to RTT, do not clamp down to 0.04s."""
+    from unittest.mock import MagicMock
+
+    from scanner.engine import _run_upload_probe
+
+    mock_session = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_session.post.return_value = mock_resp
+
+    call_times = [0.0, 0.43]
+    monkeypatch.setattr("time.perf_counter", lambda: call_times.pop(0) if call_times else 0.43)
+
+    mbps, bytes_sent, effective, err = _run_upload_probe(
+        mock_session, "http://test.url", size_bytes=250_000, timeout_s=10.0, rtt_sec=0.40
+    )
+    assert err == ""
+    assert bytes_sent == 250_000
+    assert effective == pytest.approx(0.43, abs=0.01)
+    assert mbps == pytest.approx((250_000 * 8) / (0.43 * 1_000_000), abs=0.1)
+
+
+def test_longevity_test_ip_late_drop_uses_last_chunk_time(monkeypatch, tmp_path):
+    """A transient reset after streaming chunks must measure stall from last_chunk_time, not request start."""
+    import requests
+
+    from scanner.engine import longevity_test_ip
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    base = ScanResult(ip="1.1.1.1", port=443, ok=True)
+    fake_xray = tmp_path / "xray"
+    fake_xray.touch()
+
+    class MockXray:
+        def __init__(self, *args, **kwargs):
+            self.proxies = {"http": "socks5://127.0.0.1:1080", "https": "socks5://127.0.0.1:1080"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr("scanner.engine.XrayProcess", MockXray)
+
+    clock = {"t": 0.0}
+
+    def fake_perf_counter():
+        return clock["t"]
+
+    def fake_sleep(dt):
+        clock["t"] += dt
+
+    class LateDropResponse:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def iter_content(self, chunk_size=32 * 1024):
+            clock["t"] += 29.0
+            yield b"\x00" * (128 * 1024)
+            clock["t"] += 0.1
+            raise requests.exceptions.ConnectionError("late brief reset")
+
+    monkeypatch.setattr("scanner.engine.time.perf_counter", fake_perf_counter)
+    monkeypatch.setattr("scanner.engine.time.sleep", fake_sleep)
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: LateDropResponse())
+
+    res = longevity_test_ip(v, base, fake_xray, duration=30, timeout=5)
+    # Only ~0.5s stall out of ~29.3s (~1.7%) instead of charging full 5s cur_timeout (~17%)
+    assert res.longevity_loss is not None
+    assert res.longevity_loss <= 5.0
+    assert res.sustained is True
+
+
+def test_run_latency_scan_parallel_batches(monkeypatch, tmp_path):
+    """With concurrency > batch_size, run multiple BatchXrayProcess chunks concurrently."""
+    import threading
+    import time
+
+    from scanner.engine import run_latency_scan
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    pairs = [(f"104.16.1.{i}", 443) for i in range(1, 41)]  # 2 batches of 20
+    lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+
+    class FakeBatch:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            with lock:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            time.sleep(0.05)
+            return self
+
+        def __exit__(self, *args):
+            with lock:
+                state["active"] -= 1
+
+        def get_proxies_for_endpoint(self, ip, port):
+            return {"http": "socks5h://127.0.0.1:1080"}
+
+    monkeypatch.setattr("scanner.engine.BatchXrayProcess", FakeBatch)
+    monkeypatch.setattr(
+        "scanner.engine._probe_via_proxies",
+        lambda ip, port, proxies, timeout, url: (
+            ScanResult(ip=ip, port=port, ok=True, latency_ms=20.0, status_code=204),
+            "",
+        ),
+    )
+
+    out = run_latency_scan(v, pairs, tmp_path / "xray", concurrency=30, timeout=2, tries=1)
+    assert len(out) == 40
+    assert len({(r.ip, r.port) for r in out}) == 40
+    assert state["max_active"] == 2
+
+
+def test_speed_test_ip_skips_upload_when_download_fails(monkeypatch, tmp_path):
+    from scanner.engine import speed_test_ip
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    base = ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=30.0)
+    fake_xray = tmp_path / "xray"
+    fake_xray.touch()
+    upload_called = {"called": False}
+
+    class MockXray:
+        def __init__(self, *args, **kwargs):
+            self.proxies = {"http": "socks5://127.0.0.1:1080", "https": "socks5://127.0.0.1:1080"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class MockSession:
+        def __init__(self):
+            self.proxies = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, *args, **kwargs):
+            raise TimeoutError("download failed")
+
+        def post(self, *args, **kwargs):
+            upload_called["called"] = True
+            raise AssertionError("upload should not be called when download fails")
+
+    import requests
+
+    monkeypatch.setattr("scanner.engine.XrayProcess", MockXray)
+    monkeypatch.setattr(requests, "Session", MockSession)
+
+    res = speed_test_ip(v, base, fake_xray, timeout=2, speed_bytes=1_000_000, speed_duration=3, speed_url_template="http://test/{bytes}", test_upload=True, upload_bytes=250_000)
+    assert res.ok is False
+    assert upload_called["called"] is False
+
+
+def test_execute_post_scan_full_skips_speed_for_dropped_longevity(monkeypatch, tmp_path):
+    from scanner.engine import execute_configured_post_scan_tests
+    from scanner.models import AppSettings, VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    working = [
+        ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=20.0),
+        ScanResult(ip="1.1.1.2", port=443, ok=True, latency_ms=25.0),
+    ]
+    speed_ips = []
+
+    monkeypatch.setattr("scanner.engine.run_stability_stage", lambda *a, **kw: working)
+    monkeypatch.setattr(
+        "scanner.engine.run_longevity_stage",
+        lambda *a, **kw: [
+            ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=20.0, sustained=True, longevity_loss=0.0),
+            ScanResult(ip="1.1.1.2", port=443, ok=True, latency_ms=25.0, sustained=False, longevity_loss=40.0),
+        ],
+    )
+
+    def _fake_speed(_v, cands, *a, **kw):
+        speed_ips.extend([r.ip for r in cands])
+        return [ScanResult(ip=r.ip, port=r.port, ok=True, latency_ms=r.latency_ms, sustained=r.sustained, speed_mbps=30.0) for r in cands]
+
+    monkeypatch.setattr("scanner.engine.run_speed_stage", _fake_speed)
+    monkeypatch.setattr("scanner.engine.enrich_results_with_colo", lambda *a, **kw: None)
+
+    settings = AppSettings(post_scan_mode="full", longevity_test=True, top_targets=10)
+    out, _, _, prefix = execute_configured_post_scan_tests(settings, v, working, tmp_path / "xray", tmp_path)
+    assert prefix == "clean_ips_full_tested"
+    assert speed_ips == ["1.1.1.1"]
+    assert len(out) == 2
+
+
+
+
 
 

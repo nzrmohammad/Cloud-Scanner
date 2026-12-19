@@ -12,6 +12,7 @@ from scanner.analytics import (
 from scanner.config import ConfigManager, load_saved_vless_config, parse_vless, save_vless_config
 from scanner.constants import (
     APP_HEADER,
+    DEFAULT_CF_HTTP_PORTS,
     DEFAULT_CF_TLS_PORTS,
     DEFAULT_CONCURRENCY,
     DEFAULT_LONGEVITY_DURATION,
@@ -71,6 +72,21 @@ except ImportError:
 logger = get_logger("app")
 
 
+def _http_tls_port_warning(v: VlessConfig, ports: List[int]) -> Optional[str]:
+    """Return a warning message if non-TLS Cloudflare HTTP ports are combined with TLS/REALITY."""
+    sec = (v.query.get("security") or "none").strip().lower()
+    if sec not in {"tls", "reality"}:
+        return None
+    http_ports = [p for p in ports if p in DEFAULT_CF_HTTP_PORTS]
+    if not http_ports:
+        return None
+    ports_str = ", ".join(str(p) for p in http_ports)
+    return (
+        f"Warning: Cloudflare HTTP port(s) [{ports_str}] are non-TLS, "
+        f"but your VLESS config uses security={sec}. They will fail unless you use security=none."
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=f"{APP_HEADER} - Cloudflare Clean-IP scanner for VLESS + Xray")
     p.add_argument("-c", "--config", help="VLESS URI or text file containing a VLESS URI")
@@ -83,7 +99,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     p.add_argument("--tries", type=int, default=DEFAULT_TRIES)
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
-    p.add_argument("--max-hosts", type=int, default=MAX_DEFAULT_HOSTS, help="Maximum targets to load. 0/default = unlimited; positive numbers cap and sample large ISP ranges.")
+    p.add_argument("--max-hosts", type=int, default=MAX_DEFAULT_HOSTS, help=f"Maximum targets to load (default: {MAX_DEFAULT_HOSTS}, 0 = unlimited). Positive numbers cap and sample large ISP ranges.")
     p.add_argument("--url", default=DEFAULT_URL)
     p.add_argument("--loglevel", choices=["debug", "info", "warning", "error", "none"], default="warning")
     p.add_argument("--recheck", action="store_true", help="After the first scan, re-test working IPs and save updated results")
@@ -289,12 +305,14 @@ class CloudScannerApp:
                     total_endpoints = len(build_target_pairs(targets, ports))
                     est_time = max(3, int(total_endpoints / max(1, settings.workers * 2)))
 
-                    render_stage(
-                        "Scan Plan & Dry-Run",
+                    port_warn = _http_tls_port_warning(v, ports)
+                    plan_subtitle = (
                         f"Source: {target_label} | IPs: {len(targets)} | Ports: {len(ports)} | Total Endpoints: {total_endpoints} | Workers: {settings.workers}\n"
-                        f"Estimated duration: ~{est_time}s (with TCP prefilter).",
-                        "cyan",
+                        f"Estimated duration: ~{est_time}s (with TCP prefilter)."
                     )
+                    if port_warn:
+                        plan_subtitle += f"\n[yellow]{port_warn}[/yellow]"
+                    render_stage("Scan Plan & Dry-Run", plan_subtitle, "cyan")
                     try:
                         prompt_continue_nav("Press Enter to begin scan", allow_back=True)
                     except NavigationBack:
@@ -408,8 +426,15 @@ class CloudScannerApp:
             return 0
 
         is_config_file = not args.config or not args.config.startswith("vless://")
-        cfg_mgr = ConfigManager(args.config) if (args.config and not args.config.startswith("vless://")) else self.config_manager
-        settings = cfg_mgr.load_settings()
+        if args.config and not args.config.startswith("vless://"):
+            cfg_mgr = ConfigManager(args.config)
+            if not cfg_mgr.config_path.exists():
+                cprint(f"Config file not found: {args.config}", "red")
+                return 2
+            settings = cfg_mgr.load_settings(auto_create=False)
+        else:
+            cfg_mgr = self.config_manager
+            settings = cfg_mgr.load_settings()
 
         using_isp_cli = bool(args.isp_category)
         cfg_val = args.config if (args.config and args.config.startswith("vless://")) else (settings.vless_raw or load_saved_vless_config())
@@ -442,10 +467,7 @@ class CloudScannerApp:
                 ports = list(DEFAULT_CF_TLS_PORTS)
             elif args.ports:
                 if args.ports.strip().lower() == "config":
-                    if is_config_file and settings.ports:
-                        ports = [p for p in settings.ports if 1 <= p <= 65535]
-                    else:
-                        ports = [v.port]
+                    ports = [v.port]
                 else:
                     ports = [int(p.strip()) for p in args.ports.split(",") if p.strip()]
                     for p in ports:
@@ -484,9 +506,6 @@ class CloudScannerApp:
                     longevity_enabled = True
                 elif mode == "speed":
                     speed_enabled = True
-
-                if mode == "none" and settings.longevity_test:
-                    longevity_enabled = True
 
             concurrency: int = (
                 max(1, int(args.concurrency))
@@ -558,6 +577,10 @@ class CloudScannerApp:
         except Exception as e:
             cprint(str(e), "red")
             return 2
+
+        port_warn = _http_tls_port_warning(v, ports)
+        if port_warn:
+            cprint(port_warn, "yellow")
 
         total_prefilter = len(build_target_pairs(targets, ports))
         try:
@@ -669,41 +692,47 @@ class CloudScannerApp:
 
         if speed_enabled and final_results:
             final_results = [r for r in final_results if r.ok]
-            if top_limit > 0 and len(final_results) > top_limit:
-                final_results = filter_diverse_endpoints(
-                    sorted(final_results, key=recheck_sort_key if recheck_enabled else lambda r: (r.latency_ms if r.latency_ms is not None else 10**12)),
+            dropped_after_longevity = [r for r in final_results if longevity_enabled and r.sustained is False]
+            speed_pool = [r for r in final_results if not (longevity_enabled and r.sustained is False)]
+            if top_limit > 0 and len(speed_pool) > top_limit:
+                speed_pool = filter_diverse_endpoints(
+                    sorted(speed_pool, key=recheck_sort_key if recheck_enabled else lambda r: (r.latency_ms if r.latency_ms is not None else 10**12)),
                     max_targets=top_limit,
                     max_per_subnet=2,
                 )
-            try:
-                final_results = run_speed_stage(
-                    v,
-                    final_results,
-                    xray,
-                    speed_workers,
-                    speed_duration,
-                    args.speed_timeout,
-                    download_mb,
-                    upload_mb=upload_mb,
-                    speed_url=args.speed_url,
-                    loglevel=args.loglevel,
-                    on_stage=render_stage,
-                    make_reporter=progress_reporter,
-                )
-                enrich_results_with_colo(v, final_results, xray, workers=speed_workers, timeout=timeout)
-                if recheck_enabled and longevity_enabled:
-                    final_prefix = "clean_ips_full_tested"
-                else:
-                    final_prefix = "clean_ips_speed_tested"
-                txt, csvp = save_results(final_results, out_dir, final_prefix, include_speed_errors=True, vless_config=v)
-            except ScanInterrupted as interrupted:
-                final_results = interrupted.results
-                interrupted_prefix = "clean_ips_full_interrupted" if (recheck_enabled and longevity_enabled) else "clean_ips_speed_tested_interrupted"
-                txt, csvp = save_results(final_results, out_dir, interrupted_prefix, include_speed_errors=True, vless_config=v)
-                cprint("Ctrl+C detected. Partial speed-test results were saved.", "yellow")
-                show_final_results(final_results, txt, csvp, filename_prefix=interrupted_prefix, vless_config=v, save_recommendations=False)
-                return 130
-            show_final_results(final_results, txt, csvp, filename_prefix=final_prefix, vless_config=v, save_recommendations=False)
+            if speed_pool:
+                try:
+                    tested_speed = run_speed_stage(
+                        v,
+                        speed_pool,
+                        xray,
+                        speed_workers,
+                        speed_duration,
+                        args.speed_timeout,
+                        download_mb,
+                        upload_mb=upload_mb,
+                        speed_url=args.speed_url,
+                        loglevel=args.loglevel,
+                        on_stage=render_stage,
+                        make_reporter=progress_reporter,
+                    )
+                    final_results = tested_speed + dropped_after_longevity
+                    enrich_results_with_colo(v, final_results, xray, workers=speed_workers, timeout=timeout)
+                    if recheck_enabled and longevity_enabled:
+                        final_prefix = "clean_ips_full_tested"
+                    else:
+                        final_prefix = "clean_ips_speed_tested"
+                    txt, csvp = save_results(final_results, out_dir, final_prefix, include_speed_errors=True, vless_config=v)
+                except ScanInterrupted as interrupted:
+                    final_results = interrupted.results + dropped_after_longevity
+                    interrupted_prefix = "clean_ips_full_interrupted" if (recheck_enabled and longevity_enabled) else "clean_ips_speed_tested_interrupted"
+                    txt, csvp = save_results(final_results, out_dir, interrupted_prefix, include_speed_errors=True, vless_config=v)
+                    cprint("Ctrl+C detected. Partial speed-test results were saved.", "yellow")
+                    show_final_results(final_results, txt, csvp, filename_prefix=interrupted_prefix, vless_config=v, save_recommendations=False)
+                    return 130
+                show_final_results(final_results, txt, csvp, filename_prefix=final_prefix, vless_config=v, save_recommendations=False)
+            elif dropped_after_longevity:
+                cprint("All endpoints failed Anti-Drop; skipping speed benchmark.", "yellow")
 
         summary_results = [r for r in final_results if r.ok] if final_results else []
         if summary_results and (args.max_latency > 0 or args.min_speed > 0):

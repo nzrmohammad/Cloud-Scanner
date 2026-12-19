@@ -3,12 +3,13 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "Cloud Scanner"
-APP_VERSION = "v0.4.0"
+APP_VERSION = "v0.5.0"
 APP_CHANNEL = "@Nzrmohammad"
 APP_URL = "https://t.me/Nzrmohammad"
 APP_HEADER = f"{APP_NAME} {APP_VERSION} | {APP_CHANNEL}"
 
 DEFAULT_CF_TLS_PORTS = (443, 8443, 2053, 2083, 2087, 2096)
+DEFAULT_CF_HTTP_PORTS = (80, 8080, 8880, 2052, 2082, 2086, 2095)
 DEFAULT_CONCURRENCY = 30
 DEFAULT_TIMEOUT = 3
 DEFAULT_TRIES = 1

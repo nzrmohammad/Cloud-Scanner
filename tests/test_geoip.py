@@ -141,5 +141,29 @@ def test_flush_cache_unique_tmp_file_and_cleanup(monkeypatch, tmp_path):
     assert list(tmp_path.glob("*.tmp")) == []
 
 
+def test_enrich_results_with_geoip_closes_sessions(monkeypatch):
+    from scanner import geoip
+    from scanner.models import ScanResult
+
+    closed = {"count": 0}
+
+    class FakeSession:
+        def get(self, *a, **kw):
+            raise OSError("offline")
+
+        def close(self):
+            closed["count"] += 1
+
+    monkeypatch.setattr(geoip.requests, "Session", FakeSession)
+    monkeypatch.setattr(geoip, "resolve_ip_location", lambda ip, **kw: ("US", "Anycast", "Cloudflare"))
+    monkeypatch.setattr(geoip, "_flush_cache", lambda: None)
+    monkeypatch.setattr(geoip, "_load_cache", lambda: None)
+
+    results = [ScanResult(ip="1.1.1.1", port=443, ok=True), ScanResult(ip="1.0.0.1", port=443, ok=True)]
+    geoip.enrich_results_with_geoip(results, workers=2)
+    assert closed["count"] >= 1
+
+
+
 
 

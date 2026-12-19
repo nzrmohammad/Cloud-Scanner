@@ -95,3 +95,20 @@ def test_overlapping_port_and_wildcard_targets_merged():
     assert len(sampled) == 2
     assert "1.2.3.4" in sampled
     assert "1.2.3.5" in sampled
+
+
+def test_wildcard_cidr_port_and_both_ends_range_port():
+    assert clean_target_token("104.16.1.*") == "104.16.1.0/24"
+    assert clean_target_token("104.16.1.*:8443") == "104.16.1.0/24:8443"
+    assert clean_target_token("104.16.*.*") == "104.16.0.0/16"
+
+    cidr_port = expand_targets(["192.168.1.0/30:8443"], max_hosts=10)
+    assert cidr_port == ["192.168.1.1:8443", "192.168.1.2:8443"]
+
+    both_ports = expand_targets(["192.168.1.10:2053-192.168.1.11:2053"], max_hosts=10)
+    assert both_ports == ["192.168.1.10:2053", "192.168.1.11:2053"]
+
+    # Duplicate ranges should merge BEFORE max_hosts limit check
+    dedup = expand_targets(["192.168.1.0/30", "192.168.1.0/30"], max_hosts=2, sample_if_too_many=False)
+    assert dedup == ["192.168.1.1", "192.168.1.2"]
+

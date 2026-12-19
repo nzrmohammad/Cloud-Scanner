@@ -454,3 +454,61 @@ def test_base_xray_process_gc_safe_uninitialized():
     proc.__del__()
 
 
+def test_reality_outbound_omits_allow_insecure():
+    v = parse_vless("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sni=example.com&type=tcp&allowInsecure=1#R")
+    outbound = vless_to_xray_outbound(v, "1.1.1.1", port=443)
+    assert "allowInsecure" not in outbound["streamSettings"]["realitySettings"]
+
+
+def test_xray_bind_conflict_retry_keeps_old_port_reserved(monkeypatch, tmp_path):
+    from scanner import xray as xray_mod
+
+    fake_xray = tmp_path / "xray.exe"
+    fake_xray.write_text("dummy", encoding="utf-8")
+    v = parse_vless("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws#T")
+    xp = xray_mod.XrayProcess(fake_xray, v, "1.1.1.1", 443)
+    first_port = xp.socks_port
+    attempts = {"n": 0}
+    reserved_during_realloc = {"present": False}
+
+    orig_realloc = xp._reallocate_ports
+
+    def _spy_realloc():
+        with xray_mod._PORT_LOCK:
+            reserved_during_realloc["present"] = first_port in xray_mod._RESERVED_LOCAL_PORTS
+        orig_realloc()
+
+    class FakeProc:
+        def __init__(self, args, **kw):
+            attempts["n"] += 1
+            self.idx = attempts["n"]
+            if self.idx == 1:
+                cfg_idx = args.index("-config") + 1
+                err_file = xray_mod.Path(args[cfg_idx]).parent / "xray_stderr.log"
+                err_file.write_text("listen tcp 127.0.0.1:1: bind: address already in use\n", encoding="utf-8")
+
+        def poll(self):
+            return 23 if self.idx == 1 else None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(xp, "_reallocate_ports", _spy_realloc)
+    monkeypatch.setattr(xray_mod.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(xray_mod, "wait_ports", lambda ports, timeout, proc=None: attempts["n"] >= 2)
+    monkeypatch.setattr(xray_mod, "_assign_process_to_job", lambda proc: None)
+    monkeypatch.setattr(xray_mod, "_cached_xray_version", lambda path: "26.11.9")
+
+    with xp:
+        assert attempts["n"] == 2
+        assert reserved_during_realloc["present"] is True
+        assert xp.socks_port != first_port
+
+
+

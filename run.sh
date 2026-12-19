@@ -12,7 +12,7 @@ else
 fi
 
 # Install dependencies only if missing
-if ! $PYTHON_CMD -c "import rich, requests" &>/dev/null; then
+if ! $PYTHON_CMD -c "import rich, requests, socks" &>/dev/null; then
     echo "[INFO] Installing required dependencies..."
     $PYTHON_CMD -m pip install -q -r requirements.txt
 fi
