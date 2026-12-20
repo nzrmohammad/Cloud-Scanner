@@ -29,6 +29,10 @@ def mb_to_bytes(mb: int) -> int:
 DEFAULT_SPEED_BYTES = mb_to_bytes(3)
 DEFAULT_UPLOAD_BYTES = mb_to_bytes(1)
 DEFAULT_LONGEVITY_DURATION = 30
+DEFAULT_STRICT_UPLOAD_MB = 12
+DEFAULT_STRICT_UPLOAD_TOP = 10
+DEFAULT_STRICT_UPLOAD_TIMEOUT = 60
+DEFAULT_UPLOAD_BASELINE_RATIO_PASS = 0.65
 SAFE_AUTO_EXPAND_LIMIT = 50_000
 SAFE_IPV6_AUTO_EXPAND_LIMIT = 2_000
 
@@ -267,11 +271,12 @@ max_targets = 2000
 # ==============================================================
 # Quality, Anti-Drop & Speed Testing (تنظیمات تست کیفیت، عدم قطع و سرعت)
 # ==============================================================
-# Post-scan test mode: full | stability | longevity | speed | none
+# Post-scan test mode: full | stability | longevity | speed | upload_check | none
 # full: Stability + Anti-Drop (DPI Endurance) + Download & Upload Speed
 # stability: Stability (Loss% + Jitter) only
 # longevity: Anti-Drop Endurance test only
 # speed: Download & Upload Speed only
+# upload_check: Sequential heavy upload gate (exact MB, no shrinking, optional no-VPN baseline comparison)
 # none: Skip post-scan testing
 post_scan_mode = full
 
@@ -300,6 +305,27 @@ speed_duration = 5
 
 # Speed test concurrency workers (تعداد ورکر همزمان برای تست سرعت)
 speed_workers = 6
+
+# ==============================================================
+# Strict / Heavy Upload Gate (تست سنگین آپلود - مخصوص فایروال محدودکننده آپلود)
+# ==============================================================
+# Exact upload size in MB for upload_check mode (حجم واقعی آپلود - بدون کوچک‌سازی خودکار)
+strict_upload_mb = 12
+
+# Number of top diverse endpoints to test sequentially (تعداد برترین آی‌پی‌ها برای تست تک‌ورکر آپلود سنگین)
+strict_upload_top = 10
+
+# Timeout in seconds per endpoint for strict upload (مهلت زمانی هر اندپوینت به ثانیه)
+strict_upload_timeout = 60
+
+# POST endpoint accepting raw streaming uploads (آدرس آپلود مستقیم)
+strict_upload_url = https://speed.cloudflare.com/__up
+
+# Measure direct no-VPN baseline upload once before testing (مقایسه با سرعت آپلود واقعی بدون VPN)
+strict_upload_baseline = true
+
+# Also run strict upload check at the end of full mode on top results (اجرای تست سنگین آپلود در انتهای حالت full)
+strict_upload_in_full = false
 """
 
 

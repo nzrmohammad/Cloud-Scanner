@@ -6,7 +6,11 @@ from scanner.constants import (
     DEFAULT_CF_TLS_PORTS,
     DEFAULT_CONCURRENCY,
     DEFAULT_LONGEVITY_DURATION,
+    DEFAULT_STRICT_UPLOAD_MB,
+    DEFAULT_STRICT_UPLOAD_TIMEOUT,
+    DEFAULT_STRICT_UPLOAD_TOP,
     DEFAULT_TIMEOUT,
+    DEFAULT_UPLOAD_URL,
     DEFAULT_URL,
     MAX_DEFAULT_HOSTS,
     app_dir,
@@ -42,6 +46,12 @@ class ScanResult:
     upload_bytes: int = 0
     upload_duration: Optional[float] = None
     upload_error: str = ""
+    strict_upload_mbps: Optional[float] = None
+    strict_upload_bytes: int = 0
+    strict_upload_duration: Optional[float] = None
+    strict_upload_ok: Optional[bool] = None
+    strict_upload_ratio: Optional[float] = None
+    strict_upload_error: str = ""
     recheck_passed: int = 0
     recheck_total: int = 0
     packet_loss: Optional[float] = None
@@ -89,7 +99,7 @@ class AppSettings:
     test_url: str = DEFAULT_URL
     max_targets: int = MAX_DEFAULT_HOSTS
     output_dir: Path = field(default_factory=lambda: app_dir() / "results")
-    post_scan_mode: str = "full"  # full, stability, speed, longevity, none
+    post_scan_mode: str = "full"  # full, stability, speed, longevity, upload_check, none
     top_targets: int = 30
     ping_samples: int = 8
     longevity_test: bool = True
@@ -98,6 +108,12 @@ class AppSettings:
     upload_mb: int = 1
     speed_duration: int = 5
     speed_workers: int = 6
+    strict_upload_mb: int = DEFAULT_STRICT_UPLOAD_MB
+    strict_upload_top: int = DEFAULT_STRICT_UPLOAD_TOP
+    strict_upload_timeout: int = DEFAULT_STRICT_UPLOAD_TIMEOUT
+    strict_upload_url: str = DEFAULT_UPLOAD_URL
+    strict_upload_baseline: bool = True
+    strict_upload_in_full: bool = False
 
 
 @dataclass

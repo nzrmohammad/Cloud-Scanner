@@ -411,5 +411,60 @@ def test_http_tls_port_warning():
     assert _http_tls_port_warning(v_none, [80, 8080]) is None
 
 
+def test_run_cli_strict_upload_exports_upload_checked_files(monkeypatch, tmp_path):
+    xray_bin = tmp_path / "xray.exe"
+    xray_bin.write_text("dummy", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    scan_res = [ScanResult(ip="104.16.1.1", port=443, ok=True, latency_ms=50.0, status_code=204)]
+    up_res = [
+        ScanResult(
+            ip="104.16.1.1",
+            port=443,
+            ok=True,
+            latency_ms=50.0,
+            strict_upload_ok=True,
+            strict_upload_mbps=9.5,
+            strict_upload_bytes=12_000_000,
+            strict_upload_duration=10.1,
+            strict_upload_ratio=0.95,
+        )
+    ]
+
+    monkeypatch.setattr("scanner.app._run_scan_with_tracking", lambda **kw: (scan_res, 1))
+    monkeypatch.setattr("scanner.app.run_strict_upload_stage", lambda *a, **kw: up_res)
+    monkeypatch.setattr("scanner.app.enrich_results_with_colo", lambda *a, **kw: None)
+    monkeypatch.setattr("scanner.app.show_final_results", lambda *a, **kw: None)
+
+    app = CloudScannerApp(
+        [
+            "-c",
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws#UP",
+            "-t",
+            "104.16.1.1",
+            "--strict-upload",
+            "--strict-upload-mb",
+            "12",
+            "--xray",
+            str(xray_bin),
+            "-o",
+            str(out_dir),
+        ]
+    )
+    try:
+        rc = app.run()
+        assert rc == 0
+        txt = (out_dir / "clean_ips_upload_checked.txt").read_text(encoding="utf-8")
+        csv = (out_dir / "clean_ips_upload_checked.csv").read_text(encoding="utf-8")
+        assert "upload_check: PASS" in txt
+        assert "12.00 MB" in txt
+        assert "strict_upload_mbps" in csv
+        assert "9.50" in csv
+    finally:
+        close_logging()
+        set_geoip_cache_dir(app_dir() / "results")
+
+
+
 
 

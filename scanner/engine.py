@@ -21,6 +21,7 @@ from scanner.analytics import (
     longevity_sort_key,
     recheck_sort_key,
     speed_sort_key,
+    strict_upload_sort_key,
 )
 from scanner.constants import (
     APP_HEADER,
@@ -29,8 +30,11 @@ from scanner.constants import (
     DEFAULT_LONGEVITY_DURATION,
     DEFAULT_SPEED_BYTES,
     DEFAULT_SPEED_URL,
+    DEFAULT_STRICT_UPLOAD_MB,
+    DEFAULT_STRICT_UPLOAD_TIMEOUT,
     DEFAULT_TIMEOUT,
     DEFAULT_TRIES,
+    DEFAULT_UPLOAD_BASELINE_RATIO_PASS,
     DEFAULT_UPLOAD_BYTES,
     DEFAULT_UPLOAD_URL,
     DEFAULT_URL,
@@ -319,9 +323,15 @@ def test_ip(
 class StreamUploadPayload:
     """Zero-RAM streaming upload payload that isolates TLS/TCP setup from data transfer timing."""
 
-    def __init__(self, size: int, chunk_size: int = 64 * 1024):
+    def __init__(
+        self,
+        size: int,
+        chunk_size: int = 64 * 1024,
+        abort_event: Optional[threading.Event] = None,
+    ):
         self.size = size
         self.chunk_size = chunk_size
+        self.abort_event = abort_event
         self.bytes_sent = 0
         self.transfer_start: Optional[float] = None
         self.transfer_end: Optional[float] = None
@@ -332,6 +342,8 @@ class StreamUploadPayload:
         self.transfer_start = None
         self.transfer_end = None
         while self.bytes_sent < self.size:
+            if self.abort_event is not None and self.abort_event.is_set():
+                raise InterruptedError("Upload aborted")
             if self.transfer_start is None:
                 self.transfer_start = time.perf_counter()
             to_send = min(len(self._buffer), self.size - self.bytes_sent)
@@ -612,6 +624,296 @@ def run_speed_tests(
 
     results = _run_concurrent_tasks(targets, _test, workers, "speed test", on_result=on_result, abort_event=ev)
     return sorted(results, key=speed_sort_key)
+
+
+def measure_upload_baseline(
+    upload_url: str = DEFAULT_UPLOAD_URL,
+    size_bytes: int = mb_to_bytes(3),
+    timeout_s: float = 30.0,
+    abort_event: Optional[threading.Event] = None,
+) -> Tuple[Optional[float], str]:
+    """Measure direct (no-VPN) baseline upload speed once so strict upload tests can compare against real line speed."""
+    if requests is None:
+        return None, "requests[socks] is not installed"
+    if abort_event is not None and abort_event.is_set():
+        return None, "Aborted"
+    target_bytes = max(250_000, min(size_bytes, mb_to_bytes(3)))
+    payload = StreamUploadPayload(target_bytes, abort_event=abort_event)
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            up_start = time.perf_counter()
+            resp = session.post(
+                upload_url,
+                data=payload,
+                timeout=max(10.0, float(timeout_s)),
+                headers={"User-Agent": APP_HEADER, "Content-Type": "application/octet-stream"},
+            )
+            elapsed = max(0.05, time.perf_counter() - up_start)
+            if resp.status_code == 429:
+                return None, "HTTP 429 (rate-limited)"
+            if 200 <= resp.status_code < 400 and payload.bytes_sent >= target_bytes:
+                mbps = (payload.bytes_sent * 8) / (elapsed * 1_000_000)
+                return round(mbps, 2), ""
+            return None, f"HTTP {resp.status_code}"
+    except (InterruptedError, KeyboardInterrupt):
+        if abort_event is not None:
+            abort_event.set()
+        raise
+    except Exception as exc:
+        if abort_event is not None and abort_event.is_set():
+            raise InterruptedError("Upload aborted") from exc
+        logger.debug("Baseline direct upload measurement failed: %s", exc)
+        return None, str(exc).split("\n", 1)[0][:100]
+
+
+def _format_short_upload_error(exc: Exception) -> str:
+    """Turn verbose urllib3/requests exception tuples into concise diagnostic labels."""
+    raw = str(exc or "").strip()
+    low = raw.lower()
+    if "10054" in low or "connection reset" in low or "forcibly closed" in low:
+        return "ConnectionReset(10054)" if "10054" in low else "ConnectionReset"
+    if "10061" in low or "refused" in low:
+        return "ConnectionRefused(10061)" if "10061" in low else "ConnectionRefused"
+    if "timed out" in low or "timeout" in low:
+        return "Timed out"
+    if "ssleof" in low or "unexpected_eof" in low:
+        return "SSLEOFError"
+    if "remotedisconnected" in low or "remote end closed" in low:
+        return "RemoteDisconnected"
+    return raw.split("\n", 1)[0][:60]
+
+
+def strict_upload_test_ip(
+    v: VlessConfig,
+    base_result: ScanResult,
+    xray: Path,
+    upload_bytes: int = mb_to_bytes(DEFAULT_STRICT_UPLOAD_MB),
+    timeout_s: float = float(DEFAULT_STRICT_UPLOAD_TIMEOUT),
+    upload_url: str = DEFAULT_UPLOAD_URL,
+    baseline_mbps: Optional[float] = None,
+    loglevel: str = "warning",
+    abort_event: Optional[threading.Event] = None,
+) -> ScanResult:
+    """Upload the exact requested byte payload without shrinking or 50KB fallback.
+
+    Detects firewall upload/packet-count drops and throttling accurately by reporting
+    exact bytes sent before any reset/timeout, handling HTTP 429 as indeterminate rather
+    than a DPI drop, and optionally scoring against a direct no-VPN baseline speed.
+    """
+    out = replace(base_result)
+    if requests is None:
+        out.strict_upload_ok = False
+        out.strict_upload_error = "requests[socks] is not installed"
+        return out
+    if abort_event is not None and abort_event.is_set():
+        out.strict_upload_ok = None
+        out.ok = False
+        out.error = "Aborted"
+        return out
+
+    ip, port = base_result.ip, base_result.port
+    target_bytes = max(1, int(upload_bytes))
+    payload = StreamUploadPayload(target_bytes, abort_event=abort_event)
+    try:
+        with XrayProcess(xray, v, ip, port, loglevel=loglevel, ready_timeout=min(4.0, max(3.0, timeout_s))) as xp:
+            with requests.Session() as session:
+                session.proxies = xp.proxies
+                up_start = time.perf_counter()
+                resp = session.post(
+                    upload_url,
+                    data=payload,
+                    timeout=max(10.0, float(timeout_s)),
+                    headers={"User-Agent": APP_HEADER, "Content-Type": "application/octet-stream"},
+                )
+                up_elapsed = max(0.05, time.perf_counter() - up_start)
+                out.strict_upload_bytes = payload.bytes_sent
+
+                if resp.status_code == 429:
+                    out.strict_upload_ok = None
+                    out.strict_upload_error = "HTTP 429 (rate-limited)"
+                    return out
+                if not (200 <= resp.status_code < 400):
+                    out.strict_upload_ok = False
+                    out.strict_upload_error = f"HTTP {resp.status_code}"
+                    return out
+
+                rtt_sec = (base_result.latency_ms or 0.0) / 1000.0
+                if rtt_sec > 0 and up_elapsed > rtt_sec * 1.25 and (up_elapsed - rtt_sec) >= 0.1:
+                    effective = up_elapsed - rtt_sec
+                else:
+                    effective = up_elapsed
+                effective = max(0.05, effective)
+                mbps = (payload.bytes_sent * 8) / (effective * 1_000_000)
+
+                out.strict_upload_mbps = round(mbps, 2)
+                out.strict_upload_duration = round(effective, 3)
+                if out.upload_mbps is None:
+                    out.upload_mbps = out.strict_upload_mbps
+                    out.upload_bytes = out.strict_upload_bytes
+                    out.upload_duration = out.strict_upload_duration
+                    out.upload_error = ""
+
+                if baseline_mbps is not None and baseline_mbps > 0:
+                    ratio = mbps / baseline_mbps
+                    out.strict_upload_ratio = round(ratio, 3)
+                    if ratio >= DEFAULT_UPLOAD_BASELINE_RATIO_PASS:
+                        out.strict_upload_ok = True
+                        out.strict_upload_error = ""
+                    else:
+                        out.strict_upload_ok = False
+                        out.strict_upload_error = f"Throttled ({ratio * 100:.0f}% of baseline)"
+                else:
+                    out.strict_upload_ok = True
+                    out.strict_upload_error = ""
+    except InterruptedError:
+        out.strict_upload_ok = None
+        out.strict_upload_bytes = payload.bytes_sent
+        out.ok = False
+        out.error = "Aborted"
+    except Exception as exc:
+        if abort_event is not None and abort_event.is_set():
+            out.strict_upload_ok = None
+            out.strict_upload_bytes = payload.bytes_sent
+            out.ok = False
+            out.error = "Aborted"
+            return out
+        sent_mb = payload.bytes_sent / 1_000_000
+        total_mb = target_bytes / 1_000_000
+        short_exc = _format_short_upload_error(exc)
+        logger.debug("Strict upload failed for %s after %.2f/%.2f MB: %s", out.endpoint, sent_mb, total_mb, exc)
+        out.strict_upload_ok = False
+        out.strict_upload_bytes = payload.bytes_sent
+        out.strict_upload_error = f"Dropped after {sent_mb:.1f}/{total_mb:.1f} MB ({short_exc})"
+
+    return out
+
+
+def run_strict_upload_tests(
+    v: VlessConfig,
+    targets: List[ScanResult],
+    xray: Path,
+    upload_bytes: int = mb_to_bytes(DEFAULT_STRICT_UPLOAD_MB),
+    timeout_s: float = float(DEFAULT_STRICT_UPLOAD_TIMEOUT),
+    upload_url: str = DEFAULT_UPLOAD_URL,
+    baseline_mbps: Optional[float] = None,
+    loglevel: str = "warning",
+    on_result: Optional[Callable[[ScanResult, int, int], None]] = None,
+    abort_event: Optional[threading.Event] = None,
+) -> List[ScanResult]:
+    """Run strict heavy upload tests sequentially (workers=1) so uplink bandwidth is never split."""
+    targets = [r for r in targets if r.ok]
+    if not targets:
+        return []
+
+    ev = abort_event or threading.Event()
+    results: List[ScanResult] = []
+    total = len(targets)
+    try:
+        for idx, target in enumerate(targets, 1):
+            if ev.is_set():
+                break
+            res = strict_upload_test_ip(
+                v,
+                target,
+                xray,
+                upload_bytes=upload_bytes,
+                timeout_s=timeout_s,
+                upload_url=upload_url,
+                baseline_mbps=baseline_mbps,
+                loglevel=loglevel,
+                abort_event=ev,
+            )
+            results.append(res)
+            if on_result:
+                try:
+                    on_result(res, idx, total)
+                except Exception as cb_exc:
+                    logger.debug("on_result callback error in strict upload test: %s", cb_exc)
+            if idx < total and ev.wait(1.0):
+                break
+    except KeyboardInterrupt as exc:
+        ev.set()
+        terminate_active_xray_processes()
+        raise ScanInterrupted(results, "strict upload test") from exc
+
+    return sorted(results, key=strict_upload_sort_key)
+
+
+def run_strict_upload_stage(
+    v: VlessConfig,
+    candidates: List[ScanResult],
+    xray: Path,
+    upload_mb: int = DEFAULT_STRICT_UPLOAD_MB,
+    timeout_s: int = DEFAULT_STRICT_UPLOAD_TIMEOUT,
+    upload_url: str = DEFAULT_UPLOAD_URL,
+    measure_baseline: bool = True,
+    loglevel: str = "warning",
+    on_stage: Optional[Callable[[str, str, str], None]] = None,
+    on_message: Optional[Callable[[str, str], None]] = None,
+    make_reporter: Optional[Callable[..., Any]] = None,
+    abort_event: Optional[threading.Event] = None,
+) -> List[ScanResult]:
+    """Execute sequential heavy upload verification with optional no-VPN baseline check."""
+    candidates = [c for c in candidates if c.ok]
+    if not candidates or upload_mb <= 0:
+        return candidates
+
+    baseline_mbps: Optional[float] = None
+    if measure_baseline:
+        if on_message:
+            on_message("Measuring direct (no-VPN) upload baseline...", "cyan")
+        try:
+            baseline_mbps, base_err = measure_upload_baseline(
+                upload_url=upload_url,
+                size_bytes=min(mb_to_bytes(upload_mb), mb_to_bytes(3)),
+                timeout_s=min(30.0, float(timeout_s)),
+                abort_event=abort_event,
+            )
+        except (InterruptedError, KeyboardInterrupt) as exc:
+            if abort_event is not None:
+                abort_event.set()
+            raise ScanInterrupted([], "strict upload baseline") from exc
+        if abort_event is not None and abort_event.is_set():
+            raise ScanInterrupted([], "strict upload baseline")
+        if on_message:
+            if baseline_mbps is not None:
+                on_message(f"Direct baseline upload: {baseline_mbps:.2f} Mbps (pass >= {DEFAULT_UPLOAD_BASELINE_RATIO_PASS * 100:.0f}%)", "green")
+            else:
+                on_message(f"Could not measure direct baseline ({base_err}); grading by full {upload_mb} MB completion.", "yellow")
+
+    if on_stage:
+        base_txt = f" | Baseline: {baseline_mbps:.2f} Mbps" if baseline_mbps is not None else ""
+        on_stage(
+            "Strict Heavy Upload Gate",
+            f"Sequential exact {upload_mb} MB upload on {len(candidates)} endpoint(s) (workers=1){base_txt}...",
+            "magenta",
+        )
+    if make_reporter:
+        with make_reporter("Strict Upload", len(candidates), mode="upload_check") as cb:
+            return run_strict_upload_tests(
+                v,
+                candidates,
+                xray,
+                upload_bytes=mb_to_bytes(upload_mb),
+                timeout_s=float(timeout_s),
+                upload_url=upload_url,
+                baseline_mbps=baseline_mbps,
+                loglevel=loglevel,
+                on_result=cb,
+                abort_event=abort_event,
+            )
+    return run_strict_upload_tests(
+        v,
+        candidates,
+        xray,
+        upload_bytes=mb_to_bytes(upload_mb),
+        timeout_s=float(timeout_s),
+        upload_url=upload_url,
+        baseline_mbps=baseline_mbps,
+        loglevel=loglevel,
+        abort_event=abort_event,
+    )
 
 
 def calc_percentile(sorted_data: List[float], p: float) -> float:
@@ -1453,7 +1755,7 @@ def execute_configured_post_scan_tests(
         return _save_stage_output(working_results, output_dir, "clean_ips", v)
 
     mode = settings.post_scan_mode
-    if mode not in ("full", "stability", "longevity", "speed"):
+    if mode not in ("full", "stability", "longevity", "speed", "upload_check"):
         enrich_results_with_colo(v, working_results, xray, workers=min(settings.workers, 20), timeout=settings.timeout)
         return _save_stage_output(working_results, output_dir, "clean_ips", v)
 
@@ -1518,6 +1820,32 @@ def execute_configured_post_scan_tests(
                 on_message("All endpoints failed Anti-Drop; skipping speed benchmark.", "yellow")
             tested = ranked_survivors
 
+        if settings.strict_upload_in_full:
+            up_pool = [r for r in sorted(tested, key=full_sort_key) if r.ok and r.sustained is not False]
+            if up_pool:
+                up_top = max(1, settings.strict_upload_top)
+                up_selected = up_pool[:up_top]
+                selected_keys = {(r.ip, r.port) for r in up_selected}
+                untested_rest = [r for r in tested if (r.ip, r.port) not in selected_keys]
+                try:
+                    up_checked = run_strict_upload_stage(
+                        v,
+                        up_selected,
+                        xray,
+                        upload_mb=settings.strict_upload_mb,
+                        timeout_s=settings.strict_upload_timeout,
+                        upload_url=settings.strict_upload_url,
+                        measure_baseline=settings.strict_upload_baseline,
+                        on_stage=on_stage,
+                        on_message=on_message,
+                        make_reporter=make_reporter,
+                        abort_event=abort_event,
+                    )
+                    tested = up_checked + untested_rest
+                except ScanInterrupted as interrupted:
+                    partial = interrupted.results if interrupted.results else up_selected
+                    return _save_stage_output(partial + untested_rest, output_dir, "clean_ips_full_interrupted", v, include_speed_errors=True)
+
         enrich_results_with_colo(v, tested, xray, workers=settings.speed_workers, timeout=settings.timeout)
         tested = sorted(tested, key=full_sort_key)
         return _save_stage_output(tested, output_dir, "clean_ips_full_tested", v, include_speed_errors=True)
@@ -1548,6 +1876,30 @@ def execute_configured_post_scan_tests(
 
         enrich_results_with_colo(v, tested, xray, workers=settings.speed_workers, timeout=settings.timeout)
         return _save_stage_output(tested, output_dir, "clean_ips_longevity", v)
+
+    # Mode: Strict Heavy Upload Gate (sequential exact MB upload, no shrinking)
+    if mode == "upload_check":
+        up_top = max(1, settings.strict_upload_top)
+        up_candidates = filter_diverse_endpoints(sorted_working, max_targets=up_top, max_per_subnet=2)
+        try:
+            tested = run_strict_upload_stage(
+                v,
+                up_candidates,
+                xray,
+                upload_mb=settings.strict_upload_mb,
+                timeout_s=settings.strict_upload_timeout,
+                upload_url=settings.strict_upload_url,
+                measure_baseline=settings.strict_upload_baseline,
+                on_stage=on_stage,
+                on_message=on_message,
+                make_reporter=make_reporter,
+                abort_event=abort_event,
+            )
+        except ScanInterrupted as interrupted:
+            return _save_stage_output(interrupted.results or up_candidates, output_dir, "clean_ips_upload_checked_interrupted", v, include_speed_errors=True)
+
+        enrich_results_with_colo(v, tested, xray, workers=min(settings.speed_workers, 6), timeout=settings.timeout)
+        return _save_stage_output(tested, output_dir, "clean_ips_upload_checked", v, include_speed_errors=True)
 
     # Mode: Speed only
     try:

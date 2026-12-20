@@ -401,6 +401,16 @@ def progress_reporter(stage_title: str, total: int, mode: str = "latency") -> Ge
                         console.print(f"[bright_green]RE-OK[/bright_green] {r.endpoint:<38} [bold]{lat_txt} med[/bold]{jit_txt}{loss_txt}  pass {r.recheck_passed}/{r.recheck_total}")
                     else:
                         console.print(f"[red]DROP[/red]  {r.endpoint:<38} {r.error}")
+                elif mode == "upload_check":
+                    up_s = f"{r.strict_upload_mbps:.2f} Mbps" if r.strict_upload_mbps is not None else "-"
+                    sent_s = f"{r.strict_upload_bytes / 1_000_000:.1f}MB"
+                    ratio_s = f" ({r.strict_upload_ratio * 100:.0f}%)" if r.strict_upload_ratio is not None else ""
+                    if r.strict_upload_ok is True:
+                        console.print(f"[bright_green]UP-OK[/bright_green]   {r.endpoint:<36} [bold]{up_s}{ratio_s}[/bold]  sent {sent_s}")
+                    elif r.strict_upload_ok is False:
+                        console.print(f"[red]UP-FAIL[/red] {r.endpoint:<36} [dim]{r.strict_upload_error or up_s}[/dim]")
+                    else:
+                        console.print(f"[yellow]UP-SKIP[/yellow] {r.endpoint:<36} [dim]{r.strict_upload_error or 'indeterminate'}[/dim]")
                 elif mode == "longevity":
                     loss_s = f" loss {r.longevity_loss:.0f}%" if r.longevity_loss is not None else ""
                     if r.sustained is True:
@@ -422,6 +432,10 @@ def progress_reporter(stage_title: str, total: int, mode: str = "latency") -> Ge
                 print(f"SPD {r.endpoint:<45} {down_str}")
             elif mode == "recheck" and r.ok:
                 print(f"RE-OK {r.endpoint:<45} {lat_txt}")
+            elif mode == "upload_check":
+                up_s = f"{r.strict_upload_mbps:.2f} Mbps" if r.strict_upload_mbps is not None else "-"
+                status = "UP-OK" if r.strict_upload_ok is True else ("UP-FAIL" if r.strict_upload_ok is False else "UP-SKIP")
+                print(f"{status} {r.endpoint:<40} {up_s} {r.strict_upload_error}".rstrip())
             elif mode == "longevity":
                 if r.sustained is True:
                     status = "SUSTAIN"

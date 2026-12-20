@@ -865,6 +865,241 @@ def test_longevity_test_ip_429_sets_diagnostic_and_backs_off(monkeypatch, tmp_pa
     assert sleeps and sleeps[0] >= 2.0
 
 
+def test_strict_upload_test_ip_exact_bytes_baseline_and_429(monkeypatch, tmp_path):
+    import requests
+
+    from scanner.engine import strict_upload_test_ip
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    base = ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=100.0)
+    fake_xray = tmp_path / "xray"
+    fake_xray.touch()
+    seen_sizes = []
+
+    class MockXray:
+        def __init__(self, *args, **kwargs):
+            self.proxies = {"https": "socks5h://127.0.0.1:1080"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class FakeResp:
+        def __init__(self, code):
+            self.status_code = code
+
+    clock = {"t": 0.0}
+
+    def make_session(code, elapsed_s):
+        class FakeSession:
+            def __init__(self):
+                self.proxies = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def post(self, url, data, **kw):
+                sent = b"".join(data)
+                seen_sizes.append(len(sent))
+                clock["t"] += elapsed_s
+                return FakeResp(code)
+
+        return FakeSession
+
+    monkeypatch.setattr("scanner.engine.XrayProcess", MockXray)
+    monkeypatch.setattr("scanner.engine.time.perf_counter", lambda: clock["t"])
+
+    # 1. Exact 12 MB upload at 8 Mbps vs 10 Mbps baseline -> PASS (80%)
+    target_bytes = 12_000_000
+    monkeypatch.setattr(requests, "Session", make_session(200, 12.1))
+    res_pass = strict_upload_test_ip(v, base, fake_xray, upload_bytes=target_bytes, baseline_mbps=10.0)
+    assert seen_sizes[-1] == target_bytes
+    assert res_pass.strict_upload_ok is True
+    assert res_pass.strict_upload_ratio is not None and res_pass.strict_upload_ratio >= 0.75
+    assert res_pass.upload_mbps == res_pass.strict_upload_mbps
+
+    # 2. Exact 12 MB upload throttled (~2 Mbps vs 10 Mbps baseline) -> FAIL
+    monkeypatch.setattr(requests, "Session", make_session(200, 48.0))
+    res_fail = strict_upload_test_ip(v, base, fake_xray, upload_bytes=target_bytes, baseline_mbps=10.0)
+    assert seen_sizes[-1] == target_bytes
+    assert res_fail.strict_upload_ok is False
+    assert "Throttled" in res_fail.strict_upload_error
+
+    # 3. HTTP 429 -> indeterminate (None), not falsely marked as DPI drop
+    monkeypatch.setattr(requests, "Session", make_session(429, 0.5))
+    res_429 = strict_upload_test_ip(v, base, fake_xray, upload_bytes=target_bytes, baseline_mbps=10.0)
+    assert res_429.strict_upload_ok is None
+    assert "429" in res_429.strict_upload_error
+
+
+def test_strict_upload_test_ip_reports_exact_drop_bytes(monkeypatch, tmp_path):
+    import requests
+
+    from scanner.engine import strict_upload_test_ip
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    base = ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=100.0)
+    fake_xray = tmp_path / "xray"
+    fake_xray.touch()
+
+    class MockXray:
+        def __init__(self, *args, **kwargs):
+            self.proxies = {"https": "socks5h://127.0.0.1:1080"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class DroppingSession:
+        def __init__(self):
+            self.proxies = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, data, **kw):
+            # Read 10 chunks (~640 KB) then simulate firewall RST
+            it = iter(data)
+            for _ in range(10):
+                next(it)
+            raise requests.exceptions.ConnectionError("Connection reset by peer")
+
+    monkeypatch.setattr("scanner.engine.XrayProcess", MockXray)
+    monkeypatch.setattr(requests, "Session", DroppingSession)
+
+    res = strict_upload_test_ip(v, base, fake_xray, upload_bytes=12_000_000)
+    assert res.strict_upload_ok is False
+    assert res.strict_upload_bytes == 10 * 64 * 1024
+    assert "Dropped after 0.7/12.0 MB" in res.strict_upload_error
+
+
+def test_run_strict_upload_tests_is_sequential(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    from scanner.engine import run_strict_upload_tests
+    from scanner.models import VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    targets = [ScanResult(ip=f"1.1.1.{i}", port=443, ok=True) for i in range(1, 4)]
+    lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+
+    def _fake_one(_v, r, _x, **kw):
+        with lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(0.01)
+        with lock:
+            state["active"] -= 1
+        return ScanResult(ip=r.ip, port=r.port, ok=True, strict_upload_ok=True, strict_upload_mbps=10.0)
+
+    monkeypatch.setattr("scanner.engine.strict_upload_test_ip", _fake_one)
+    monkeypatch.setattr("scanner.engine.threading.Event.wait", lambda self, timeout=None: False)
+    out = run_strict_upload_tests(v, targets, tmp_path / "xray")
+    assert len(out) == 3
+    assert state["max_active"] == 1
+
+
+def test_execute_post_scan_full_runs_strict_upload_when_enabled(monkeypatch, tmp_path):
+    from scanner.engine import execute_configured_post_scan_tests
+    from scanner.models import AppSettings, VlessConfig
+
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    working = [
+        ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=20.0),
+        ScanResult(ip="1.1.1.2", port=443, ok=True, latency_ms=25.0),
+        ScanResult(ip="1.1.1.3", port=443, ok=True, latency_ms=30.0),
+    ]
+    strict_called_with = []
+
+    monkeypatch.setattr("scanner.engine.run_stability_stage", lambda *a, **kw: working)
+    monkeypatch.setattr(
+        "scanner.engine.run_longevity_stage",
+        lambda *a, **kw: [ScanResult(ip=r.ip, port=r.port, ok=True, latency_ms=r.latency_ms, sustained=True) for r in working],
+    )
+    monkeypatch.setattr(
+        "scanner.engine.run_speed_stage",
+        lambda _v, cands, *a, **kw: [
+            ScanResult(ip=r.ip, port=r.port, ok=True, latency_ms=r.latency_ms, sustained=True, speed_mbps=30.0 - idx * 5, jitter_ms=3.0, packet_loss=0.0, recheck_passed=8, recheck_total=8)
+            for idx, r in enumerate(cands)
+        ],
+    )
+
+    def _fake_strict(_v, cands, *a, **kw):
+        strict_called_with.extend([r.ip for r in cands])
+        return [
+            ScanResult(
+                ip=r.ip,
+                port=r.port,
+                ok=True,
+                latency_ms=r.latency_ms,
+                sustained=True,
+                speed_mbps=r.speed_mbps,
+                jitter_ms=r.jitter_ms,
+                packet_loss=r.packet_loss,
+                recheck_passed=r.recheck_passed,
+                recheck_total=r.recheck_total,
+                strict_upload_ok=(r.ip == "1.1.1.2"),
+                strict_upload_ratio=(0.92 if r.ip == "1.1.1.2" else 0.1),
+            )
+            for r in cands
+        ]
+
+    monkeypatch.setattr("scanner.engine.run_strict_upload_stage", _fake_strict)
+    monkeypatch.setattr("scanner.engine.enrich_results_with_colo", lambda *a, **kw: None)
+
+    settings = AppSettings(
+        post_scan_mode="full",
+        longevity_test=True,
+        top_targets=10,
+        strict_upload_in_full=True,
+        strict_upload_top=2,
+    )
+    out, txt_path, _, prefix = execute_configured_post_scan_tests(settings, v, working, tmp_path / "xray", tmp_path)
+    assert prefix == "clean_ips_full_tested"
+    assert strict_called_with == ["1.1.1.1", "1.1.1.2"]
+    assert len(out) == 3
+    # Verified upload IP ranks #1 even though 1.1.1.1 had higher download speed
+    assert out[0].ip == "1.1.1.2"
+    txt = txt_path.read_text(encoding="utf-8")
+    assert "down:" in txt and "strict_up: PASS(92%)" in txt
+
+
+def test_run_strict_upload_stage_propagates_abort_during_baseline(monkeypatch, tmp_path):
+    import threading
+
+    from scanner.engine import run_strict_upload_stage
+    from scanner.models import ScanInterrupted, VlessConfig
+
+    ev = threading.Event()
+    v = VlessConfig(uuid="dummy", host="test.com", port=443)
+    cands = [ScanResult(ip="1.1.1.1", port=443, ok=True)]
+
+    def _raise_interrupt(**kw):
+        ev.set()
+        raise InterruptedError("Upload aborted")
+
+    monkeypatch.setattr("scanner.engine.measure_upload_baseline", _raise_interrupt)
+    with pytest.raises(ScanInterrupted):
+        run_strict_upload_stage(v, cands, tmp_path / "xray", measure_baseline=True, abort_event=ev)
+
+
+
+
+
 
 
 

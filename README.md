@@ -39,11 +39,13 @@
 - **🌍 Physical IP Geo-Location (`IP Loc`)**: Automatically resolves and displays the genuine physical host location, city, and ASN of the clean/relay IP (e.g. `[IR] Tehran`, `[DE] Frankfurt`, `[US] Anycast`) using high-speed multi-threaded queries with thread-safe in-memory caching.
 - **🏢 Cloudflare Edge PoP (`Colo`) Resolution**: Concurrently queries Cloudflare trace via the proxy tunnel to detect the exact Cloudflare edge termination airport code (e.g. `[NL] AMS`, `[TR] IST`, `[DE] FRA`).
 - **🛡️ Anti-Drop / Longevity DPI Endurance Testing**: Evaluates connection endurance over sustained continuous traffic (30s continuous flow) with cumulative stall tracking from the last received chunk, HTTP `429` backoff/diagnostics, and a rigorous loss threshold (<= 5% packet loss) to detect and filter out endpoints dropped or throttled by ISP DPI firewalls.
+- **📤 Strict Heavy Upload Gate (`upload_check`)**: Designed for firewalls that allow ping/connect but throttle or reset sustained uploads. Runs **sequentially (`workers=1`)** with exact-size payloads (e.g. `12 MB`, zero silent shrinking or 50KB fallback), optional direct no-VPN baseline comparison (`>= 65%`), exact drop-byte diagnostics (`Dropped after X.X/12.0 MB`), and `HTTP 429` rate-limit detection. Can run standalone (`post_scan_mode = upload_check` / `--strict-upload`) or automatically at the end of `full` mode (`strict_upload_in_full = true`).
 - **🌐 Full IPv4 & IPv6 Support**: Built-in support for official Cloudflare IPv6 clean ranges and subnets alongside classic IPv4 ranges.
 - **📊 Jitter & Packet-Loss Stability Analysis**: Performs multi-sample ping evaluations (RFC 3393 / RFC 3550) to identify ultra-stable connections.
 - **⚡ Real Speed Diagnostics**: Measures real **download** and **upload** throughput (`speed.cloudflare.com`) with warm-up TTFB isolation, adaptive payload sizing, and median-filtered multi-burst measurements.
 - **🧠 Smart Use-Case Recommendations**: Automatically classifies and exports optimal endpoints tailored for:
   - 🛡️ **Anti-Drop**: Sustained connections (<= 5% cumulative stall/loss) resistant to censorship throttling.
+  - 📤 **Upload Verified**: Endpoints that passed the exact-size sequential strict upload gate (ranked ahead of failed endpoints in all recommendations).
   - 🎮 **Gaming**: Minimal packet loss, consistent ping, and lowest jitter.
   - 📱 **Streaming / Instagram**: Stability-ranked bandwidth (low loss & jitter ahead of raw burst speed) for smooth video playback.
   - 🌐 **General Browsing**: Lowest latency and fastest initial HTTP handshakes for responsive web browsing.
@@ -116,7 +118,7 @@ Cloud_Scanner/
 │       ├── menus.py            # Flicker-free arrow-driven menus & multi-selectors
 │       └── screens.py          # Startup check, summary tables, results
 │
-├── tests/                      # Automated pytest test suite (141 passing)
+├── tests/                      # Automated pytest test suite (146+ passing)
 │   ├── test_analytics.py
 │   ├── test_app.py
 │   ├── test_config.py
@@ -184,6 +186,9 @@ python main.py -c "vless://..." -t 104.16.0.0/16 104.17.0.0/16 --all-cf-tls-port
 
 # Scan Iranian ISP ranges with speed test and stability check
 python main.py --isp-category iran --isp Irancell --recheck --speed-test
+
+# Run sequential 12 MB strict upload firewall gate on the top 10 diverse working endpoints
+python main.py --isp-category iran --isp Irancell --strict-upload --strict-upload-mb 12 --strict-upload-top 10
 ```
 
 ---
@@ -201,7 +206,7 @@ You can edit `config.txt` to customize default behavior:
 | `tcp_prefilter` | `true` | Ultra-fast TCP pre-filter handshake before Xray tests. |
 | `test_url` | `https://www.gstatic.com/generate_204` | URL used for latency and stability probing. |
 | `max_targets` | `2000` | Maximum target IPs to load (`0` = unlimited, `2000` safely samples huge ranges). |
-| `post_scan_mode` | `full` | Post-scan quality testing: `full`, `stability`, `longevity`, `speed`, or `none`. |
+| `post_scan_mode` | `full` | Post-scan quality testing: `full`, `stability`, `longevity`, `speed`, `upload_check`, or `none`. |
 | `top_targets` | `30` | Number of best-performing endpoints to test for speed/jitter (`0` or `all` = test ALL working IPs). |
 | `ping_samples` | `8` | Pings per endpoint for stability (packet loss & RFC jitter). |
 | `longevity_test` | `true` | Anti-Drop endurance test (sustained continuous streaming against DPI drops). |
@@ -210,6 +215,12 @@ You can edit `config.txt` to customize default behavior:
 | `upload_mb` | `1` | Upload speed test size in megabytes (`0` to skip). |
 | `speed_duration` | `5` | Speed test timeout per IP in seconds. |
 | `speed_workers` | `6` | Concurrency workers for speed testing. |
+| `strict_upload_mb` | `12` | Exact upload size (MB) for `upload_check` (never shrunk automatically). |
+| `strict_upload_top` | `10` | Top diverse endpoints tested sequentially (`workers=1`) in `upload_check` or end of `full`. |
+| `strict_upload_timeout` | `60` | Socket inactivity timeout per endpoint in seconds (`90-120` recommended on slow ADSL). |
+| `strict_upload_url` | `https://speed.cloudflare.com/__up` | Direct POST endpoint accepting raw streaming uploads. |
+| `strict_upload_baseline` | `true` | Measure direct no-VPN baseline upload once before testing (`>= 65%` = PASS). |
+| `strict_upload_in_full` | `false` | If `true`, `full` mode also runs strict upload check on top winners at the end. |
 
 ---
 
@@ -253,6 +264,9 @@ All results, benchmarks, and configuration links are saved to the `results/` fol
 | **`recommended_configs.txt`** | 🔗 Links | **Curated Ready-to-Use VLESS Links**: Hand-picked configurations categorized for Gaming (lowest jitter/loss), Streaming (stability-ranked bandwidth), Anti-Drop (steady continuous stream), and Balanced usage. Generated automatically in both interactive TUI and CLI modes (overwritten with a clear notice if no endpoints qualify). |
 | **`clean_ips_full_tested.txt`** | 📄 Text | **Deeply Benchmarked IP List**: Endpoints that successfully completed all post-scan stages (multi-ping stability, 30s DPI endurance, and speed benchmarks) with detailed metrics appended to each line. |
 | **`clean_ips_full_tested_vless.txt`** | 🔗 Links | **Full-Tested VLESS Links**: Ready-to-import `vless://` URLs for all deeply tested endpoints, enriched with remark metrics (`#Remark-104.16.1.1:443-AMS_45.2D_12.3U`). |
+| **`clean_ips_upload_checked.txt`** | 📄 Text | **Strict Upload Gate Results**: Exact-MB sequential upload verification results (`PASS` / `FAIL` / `RATE_LIMIT`), uploaded MB, baseline %, and concise drop reason. |
+| **`clean_ips_upload_checked.csv`** | 📊 CSV | **Strict Upload CSV**: Structured CSV with `upload_check_status`, `strict_upload_mbps`, `strict_upload_bytes`, `baseline_ratio_pct`, and `strict_upload_error`. |
+| **`clean_ips_upload_checked_vless.txt`** | 🔗 Links | **Strict Upload VLESS Links**: Ready-to-import links for endpoints tested by the strict upload gate. |
 | **`clean_ips.txt`** | 📄 Text | **Initial Stage Working Endpoints**: Endpoints that passed the preliminary single-ping Xray TLS handshake. |
 | **`clean_ips_vless.txt`** | 🔗 Links | **Initial Stage VLESS Links**: Ready-to-import `vless://` URLs generated from the initial latency scan with location tags. |
 | **`clean_ips.csv`** | 📊 CSV | **Structured Dataset**: Full CSV report with dedicated columns (`ip`, `port`, `ip_country`, `ip_city`, `ip_org`, `ip_location`, `download_mbps`, `upload_mbps`, `ttfb_ms`, `latency_ms`, `jitter_ms`, `packet_loss_pct`, `anti_drop_sustained`, `anti_drop_loss_pct`, `colo_code`, `colo_location`) for Excel, Google Sheets, or data pipelines. |

@@ -68,12 +68,14 @@ def recheck_sort_key(r: ScanResult) -> Tuple[float, float, float, float, str, in
     return (sustained_score, loss, jitter, latency, r.ip, r.port)
 
 
-def full_sort_key(r: ScanResult) -> Tuple[float, float, float, float, float, float, str, int]:
+def full_sort_key(r: ScanResult) -> Tuple[float, float, float, float, float, float, float, str, int]:
     """Full-test output:
-    - Sustained status first: True (0.0) < None (1.0) < False (2.0).
+    - Strict upload check first (if measured): True (0.0) < None (1.0) < False (2.0).
+    - Sustained status next: True (0.0) < None (1.0) < False (2.0).
     - For sustained (True/None): highest usable speed (loss/jitter penalized), highest upload, lowest latency, lowest jitter.
     - For dropped (False): lowest longevity loss first, lowest packet loss, lowest jitter, lowest latency, highest usable speed.
     """
+    strict_up_score = _sustained_rank(r.strict_upload_ok)
     sustained_score = _sustained_rank(r.sustained)
     usable_speed = _usable_speed_score(r.speed_mbps, r.packet_loss, r.jitter_ms)
     upload = r.upload_mbps if r.upload_mbps is not None else -1.0
@@ -83,9 +85,9 @@ def full_sort_key(r: ScanResult) -> Tuple[float, float, float, float, float, flo
     if r.sustained is False:
         long_loss = r.longevity_loss if r.longevity_loss is not None else 100.0
         pkt_loss = _loss_score(r.packet_loss)
-        return (sustained_score, long_loss, pkt_loss, jitter, latency, -usable_speed, r.ip, r.port)
+        return (strict_up_score, sustained_score, long_loss, pkt_loss, jitter, latency, -usable_speed, r.ip, r.port)
 
-    return (sustained_score, 0.0, -usable_speed, -upload, latency, jitter, r.ip, r.port)
+    return (strict_up_score, sustained_score, 0.0, -usable_speed, -upload, latency, jitter, r.ip, r.port)
 
 
 def longevity_sort_key(r: ScanResult) -> Tuple[float, float, float, str, int]:
@@ -109,8 +111,35 @@ def result_sort_key(r: ScanResult) -> Tuple[float, str, int]:
     return latency_sort_key(r)
 
 
+def strict_upload_sort_key(r: ScanResult) -> Tuple[float, float, float, str, int]:
+    """Strict upload gate ordering: passed (True) < indeterminate/429 (None) < failed (False), then highest upload Mbps."""
+    if r.strict_upload_ok is True:
+        status_rank = 0.0
+    elif r.strict_upload_ok is None:
+        status_rank = 1.0
+    else:
+        status_rank = 2.0
+    up = r.strict_upload_mbps if r.strict_upload_mbps is not None else (r.upload_mbps if r.upload_mbps is not None else -1.0)
+    latency = r.latency_ms if r.latency_ms is not None else 10**12
+    return (status_rank, -up, latency, r.ip, r.port)
+
+
+def is_upload_check_stage(filename_prefix: str, ok: Optional[List[ScanResult]] = None) -> bool:
+    """Return True if prefix or result metrics represent the standalone strict sequential upload gate stage."""
+    low = (filename_prefix or "").lower()
+    if "upload_check" in low:
+        return True
+    if "full" in low:
+        return False
+    if ok:
+        return any(r.strict_upload_ok is not None or r.strict_upload_mbps is not None or bool(r.strict_upload_error) for r in ok)
+    return False
+
+
 def output_sort_key(filename_prefix: str, ok: Optional[List[ScanResult]] = None) -> Callable[[ScanResult], Tuple]:
     """Pick the output order for each independent result file based on stage detection."""
+    if is_upload_check_stage(filename_prefix, ok):
+        return strict_upload_sort_key
     is_full, is_speed, is_recheck, is_longevity = detect_stage_flags(filename_prefix, ok or [])
     if is_full:
         return full_sort_key
@@ -219,11 +248,24 @@ def get_smart_recommendations(
     ok_sorted = sorted(
         ok,
         key=lambda r: (
+            _sustained_rank(r.strict_upload_ok),
             _sustained_rank(r.sustained),
             _loss_score(r.packet_loss),
             r.latency_ms if r.latency_ms is not None else 9999.0,
         ),
     )
+    has_strict_up_data = any(r.strict_upload_ok is not None for r in ok_sorted)
+    has_longevity_data = any(r.sustained is not None for r in ok_sorted)
+    healthy_pool = (
+        [
+            r
+            for r in ok_sorted
+            if (not has_strict_up_data or r.strict_upload_ok is not False)
+            and (not has_longevity_data or r.sustained is not False)
+        ]
+        or []
+    )
+    rec_pool = healthy_pool if healthy_pool else ok_sorted
 
     recs: List[SmartRecommendation] = []
 
@@ -234,6 +276,7 @@ def get_smart_recommendations(
         gaming_sorted = sorted(
             ok_sorted,
             key=lambda r: (
+                _sustained_rank(r.strict_upload_ok),
                 _sustained_rank(r.sustained),
                 _loss_score(r.packet_loss),
                 r.jitter_ms if r.jitter_ms is not None else 9999.0,
@@ -244,12 +287,13 @@ def get_smart_recommendations(
         jit_txt = f" | Jitter: {best_g.jitter_ms:.1f}ms" if best_g.jitter_ms is not None else ""
         up_txt = f" | Up: {best_g.upload_mbps:.1f}M" if best_g.upload_mbps is not None else ""
         drop_g = " | Anti-Drop" if best_g.sustained is True else ""
+        up_ok_g = " | Upload OK" if best_g.strict_upload_ok is True else ""
         recs.append(
             SmartRecommendation(
                 category="Gaming",
                 icon="🎮",
                 result=best_g,
-                reason=f"Ping: {_fmt_ms(best_g.latency_ms)}ms | Loss: {_fmt_loss(best_g.packet_loss)}%{jit_txt}{up_txt}{drop_g}",
+                reason=f"Ping: {_fmt_ms(best_g.latency_ms)}ms | Loss: {_fmt_loss(best_g.packet_loss)}%{jit_txt}{up_txt}{drop_g}{up_ok_g}",
                 vless_link=_make_rec_link(vless_config, best_g, "Gaming"),
             )
         )
@@ -257,12 +301,13 @@ def get_smart_recommendations(
         best_g = ok_sorted[0]
         up_txt = f" | Up: {best_g.upload_mbps:.1f}M" if best_g.upload_mbps is not None else ""
         drop_g = " | Anti-Drop" if best_g.sustained is True else ""
+        up_ok_g = " | Upload OK" if best_g.strict_upload_ok is True else ""
         recs.append(
             SmartRecommendation(
                 category="Gaming",
                 icon="🎮",
                 result=best_g,
-                reason=f"Ping: {_fmt_ms(best_g.latency_ms)}ms{up_txt}{drop_g}",
+                reason=f"Ping: {_fmt_ms(best_g.latency_ms)}ms{up_txt}{drop_g}{up_ok_g}",
                 vless_link=_make_rec_link(vless_config, best_g, "Gaming"),
             )
         )
@@ -275,6 +320,7 @@ def get_smart_recommendations(
         insta_sorted = sorted(
             insta_candidates,
             key=lambda r: (
+                _sustained_rank(r.strict_upload_ok),
                 _sustained_rank(r.sustained),
                 -_usable_speed_score(r.speed_mbps, r.packet_loss, r.jitter_ms),
                 -(r.upload_mbps or 0.0),
@@ -303,8 +349,8 @@ def get_smart_recommendations(
                 vless_link=_make_rec_link(vless_config, best_i, "Streaming"),
             )
         )
-    elif len(ok_sorted) > 1:
-        alt = ok_sorted[1]
+    elif len(rec_pool) > 1:
+        alt = rec_pool[1]
         st_reason = f"Ping: {_fmt_ms(alt.latency_ms)}ms"
         if alt.sustained is True:
             st_reason += " | Anti-Drop (High stability)"
@@ -326,20 +372,22 @@ def get_smart_recommendations(
         )
 
     # 3. Best for General Browsing / Telegram:
-    if len(ok_sorted) >= 3:
+    if len(rec_pool) >= 3:
         chosen_endpoints = {r.result.endpoint for r in recs}
-        remaining = [r for r in ok_sorted if r.endpoint not in chosen_endpoints]
-        best_gen = remaining[0] if remaining else ok_sorted[0]
-        drop_badge = " | Anti-Drop" if best_gen.sustained is True else ""
-        recs.append(
-            SmartRecommendation(
-                category="General Web",
-                icon="🌐",
-                result=best_gen,
-                reason=f"Ping: {_fmt_ms(best_gen.latency_ms)}ms | Port: {best_gen.port}{drop_badge}",
-                vless_link=_make_rec_link(vless_config, best_gen, "General"),
+        remaining = [r for r in rec_pool if r.endpoint not in chosen_endpoints]
+        if remaining:
+            best_gen = remaining[0]
+            drop_badge = " | Anti-Drop" if best_gen.sustained is True else ""
+            up_ok_gen = " | Upload OK" if best_gen.strict_upload_ok is True else ""
+            recs.append(
+                SmartRecommendation(
+                    category="General Web",
+                    icon="🌐",
+                    result=best_gen,
+                    reason=f"Ping: {_fmt_ms(best_gen.latency_ms)}ms | Port: {best_gen.port}{drop_badge}{up_ok_gen}",
+                    vless_link=_make_rec_link(vless_config, best_gen, "General"),
+                )
             )
-        )
 
     # 4. Best Anti-Drop / DPI Endurance:
     has_longevity = any(r.sustained is not None for r in ok_sorted)
@@ -349,6 +397,7 @@ def get_smart_recommendations(
             best_anti = sorted(
                 sustained_candidates,
                 key=lambda r: (
+                    _sustained_rank(r.strict_upload_ok),
                     r.longevity_loss if r.longevity_loss is not None else 999.0,
                     _loss_score(r.packet_loss),
                     -(r.speed_mbps or 0.0),
@@ -366,6 +415,23 @@ def get_smart_recommendations(
                     vless_link=_make_rec_link(vless_config, best_anti, "AntiDrop"),
                 )
             )
+
+    # 5. Best Strict Upload Verified:
+    upload_verified = [r for r in ok_sorted if r.strict_upload_ok is True]
+    if upload_verified:
+        best_up = sorted(upload_verified, key=strict_upload_sort_key)[0]
+        up_spd = f"{best_up.strict_upload_mbps:.2f} Mbps" if best_up.strict_upload_mbps is not None else "-"
+        ratio_txt = f" ({best_up.strict_upload_ratio * 100:.0f}% baseline)" if best_up.strict_upload_ratio is not None else ""
+        sent_txt = f" | Sent: {best_up.strict_upload_bytes / 1_000_000:.1f}MB" if best_up.strict_upload_bytes > 0 else ""
+        recs.append(
+            SmartRecommendation(
+                category="Upload Verified",
+                icon="📤",
+                result=best_up,
+                reason=f"Up: {up_spd}{ratio_txt}{sent_txt} | Ping: {_fmt_ms(best_up.latency_ms)}ms",
+                vless_link=_make_rec_link(vless_config, best_up, "UploadOK"),
+            )
+        )
 
     return recs
 

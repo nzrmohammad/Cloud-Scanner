@@ -367,4 +367,35 @@ def test_by_port_cleanup_does_not_delete_other_stage_prefixes(tmp_path):
     assert other_stage_file.exists()
 
 
+def test_save_scan_summary_report_includes_strict_upload_stage_and_column(tmp_path):
+    from scanner.storage import save_scan_summary_report
+
+    results = [
+        ScanResult(
+            ip="104.16.1.1",
+            port=443,
+            ok=True,
+            latency_ms=120.0,
+            strict_upload_ok=True,
+            strict_upload_mbps=6.5,
+            strict_upload_bytes=12_000_000,
+        ),
+        ScanResult(
+            ip="104.16.1.2",
+            port=2096,
+            ok=True,
+            latency_ms=100.0,
+            strict_upload_ok=False,
+            strict_upload_error="Dropped after 0.0/12.0 MB",
+        ),
+    ]
+    report_path = save_scan_summary_report(results, tmp_path, total_targets_count=10, tcp_alive_count=5)
+    text = report_path.read_text(encoding="utf-8")
+    assert "Stage 6: Strict Heavy Upload Gate  : 1/2 passed (Top UL: 6.50 Mbps)" in text
+    assert "UpGate" in text
+    assert "PASS" in text
+    assert "FAIL" in text
+
+
+
 

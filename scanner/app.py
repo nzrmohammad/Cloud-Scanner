@@ -6,6 +6,7 @@ from typing import List, Optional, Set, Tuple
 from scanner.analytics import (
     apply_result_filters,
     filter_diverse_endpoints,
+    full_sort_key,
     get_smart_recommendations,
     recheck_sort_key,
 )
@@ -17,8 +18,12 @@ from scanner.constants import (
     DEFAULT_CONCURRENCY,
     DEFAULT_LONGEVITY_DURATION,
     DEFAULT_SPEED_URL,
+    DEFAULT_STRICT_UPLOAD_MB,
+    DEFAULT_STRICT_UPLOAD_TIMEOUT,
+    DEFAULT_STRICT_UPLOAD_TOP,
     DEFAULT_TIMEOUT,
     DEFAULT_TRIES,
+    DEFAULT_UPLOAD_URL,
     DEFAULT_URL,
     MAX_DEFAULT_HOSTS,
     app_dir,
@@ -30,6 +35,7 @@ from scanner.engine import (
     run_scan,
     run_speed_stage,
     run_stability_stage,
+    run_strict_upload_stage,
 )
 from scanner.geoip import set_geoip_cache_dir
 from scanner.logger import get_logger, setup_logging
@@ -116,6 +122,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--speed-duration", type=int, default=5, help="Duration limit for each speed test in seconds")
     p.add_argument("--speed-timeout", type=int, default=20, help="Timeout for each speed test")
     p.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help="Speed test URL. Use {bytes} placeholder for download size")
+    p.add_argument("--strict-upload", action="store_true", help="Run sequential heavy upload gate (exact MB, no shrinking, baseline comparison)")
+    p.add_argument("--strict-upload-mb", type=int, default=DEFAULT_STRICT_UPLOAD_MB, help=f"Exact upload size in MB for --strict-upload (default: {DEFAULT_STRICT_UPLOAD_MB})")
+    p.add_argument("--strict-upload-top", type=int, default=DEFAULT_STRICT_UPLOAD_TOP, help=f"Top diverse endpoints for --strict-upload (default: {DEFAULT_STRICT_UPLOAD_TOP})")
+    p.add_argument("--strict-upload-timeout", type=int, default=DEFAULT_STRICT_UPLOAD_TIMEOUT, help=f"Per-endpoint timeout in seconds for --strict-upload (default: {DEFAULT_STRICT_UPLOAD_TIMEOUT})")
+    p.add_argument("--strict-upload-url", default=DEFAULT_UPLOAD_URL, help="POST upload endpoint for --strict-upload")
+    p.add_argument("--skip-upload-baseline", action="store_true", help="Skip direct no-VPN baseline measurement during --strict-upload")
     p.add_argument("--min-speed", type=float, default=0, help="Filter final output by minimum Mbps")
     p.add_argument("--max-latency", type=float, default=0, help="Filter final output by maximum latency in ms")
     p.add_argument("--list-isps", action="store_true", help="List packaged ISP range files and exit")
@@ -484,6 +496,7 @@ class CloudScannerApp:
             recheck_enabled = bool(args.recheck)
             longevity_enabled = bool(args.longevity_test)
             speed_enabled = bool(args.speed_test)
+            strict_upload_enabled = bool(args.strict_upload)
             if args.min_speed > 0:
                 speed_enabled = True
 
@@ -491,6 +504,7 @@ class CloudScannerApp:
                 "recheck" in explicit_keys
                 or "longevity_test" in explicit_keys
                 or "speed_test" in explicit_keys
+                or "strict_upload" in explicit_keys
                 or "min_speed" in explicit_keys
             )
             if is_config_file and not has_explicit_post:
@@ -499,6 +513,8 @@ class CloudScannerApp:
                     recheck_enabled = True
                     longevity_enabled = True
                     speed_enabled = True
+                    if settings.strict_upload_in_full:
+                        strict_upload_enabled = True
                 elif mode == "stability":
                     recheck_enabled = True
                 elif mode == "longevity":
@@ -506,6 +522,8 @@ class CloudScannerApp:
                     longevity_enabled = True
                 elif mode == "speed":
                     speed_enabled = True
+                elif mode == "upload_check":
+                    strict_upload_enabled = True
 
             concurrency: int = (
                 max(1, int(args.concurrency))
@@ -564,6 +582,31 @@ class CloudScannerApp:
                 if "skip_tcp_prefilter" in explicit_keys and args.skip_tcp_prefilter
                 else (bool(settings.tcp_prefilter) if is_config_file else not args.skip_tcp_prefilter)
             )
+            strict_upload_mb: int = (
+                max(1, int(args.strict_upload_mb))
+                if "strict_upload_mb" in explicit_keys
+                else max(1, int(settings.strict_upload_mb))
+            )
+            strict_upload_top: int = (
+                max(1, int(args.strict_upload_top))
+                if "strict_upload_top" in explicit_keys
+                else max(1, int(settings.strict_upload_top))
+            )
+            strict_upload_timeout: int = (
+                max(10, int(args.strict_upload_timeout))
+                if "strict_upload_timeout" in explicit_keys
+                else max(10, int(settings.strict_upload_timeout))
+            )
+            strict_upload_url: str = (
+                str(args.strict_upload_url)
+                if "strict_upload_url" in explicit_keys
+                else (str(settings.strict_upload_url) if settings.strict_upload_url else DEFAULT_UPLOAD_URL)
+            )
+            strict_upload_baseline: bool = (
+                False
+                if args.skip_upload_baseline
+                else (bool(settings.strict_upload_baseline) if is_config_file else True)
+            )
             recheck_workers: int = args.recheck_workers if args.recheck_workers is not None else concurrency
 
             if using_isp_cli:
@@ -598,7 +641,7 @@ class CloudScannerApp:
                 output_dir=out_dir,
                 total_endpoints=total_prefilter,
             )
-            has_post_scan = bool(recheck_enabled or longevity_enabled or speed_enabled)
+            has_post_scan = bool(recheck_enabled or longevity_enabled or speed_enabled or strict_upload_enabled)
             final_results = [r for r in results if r.ok]
             initial_ok_count = len(final_results)
             final_prefix = "clean_ips"
@@ -733,6 +776,46 @@ class CloudScannerApp:
                 show_final_results(final_results, txt, csvp, filename_prefix=final_prefix, vless_config=v, save_recommendations=False)
             elif dropped_after_longevity:
                 cprint("All endpoints failed Anti-Drop; skipping speed benchmark.", "yellow")
+
+        if strict_upload_enabled and final_results:
+            is_full_combined = recheck_enabled and longevity_enabled and speed_enabled and "strict_upload" not in explicit_keys
+            up_pool = [r for r in final_results if r.ok and (not longevity_enabled or r.sustained is not False)]
+            if up_pool:
+                sort_fn = full_sort_key if is_full_combined else (recheck_sort_key if recheck_enabled else lambda r: (r.latency_ms if r.latency_ms is not None else 10**12))
+                up_pool = filter_diverse_endpoints(
+                    sorted(up_pool, key=sort_fn),
+                    max_targets=strict_upload_top,
+                    max_per_subnet=2,
+                )
+                selected_keys = {(r.ip, r.port) for r in up_pool}
+                untested_rest = [r for r in final_results if (r.ip, r.port) not in selected_keys] if is_full_combined else []
+                try:
+                    up_checked = run_strict_upload_stage(
+                        v,
+                        up_pool,
+                        xray,
+                        upload_mb=strict_upload_mb,
+                        timeout_s=strict_upload_timeout,
+                        upload_url=strict_upload_url,
+                        measure_baseline=strict_upload_baseline,
+                        loglevel=args.loglevel,
+                        on_stage=render_stage,
+                        on_message=cprint,
+                        make_reporter=progress_reporter,
+                    )
+                    final_results = up_checked + untested_rest
+                    enrich_results_with_colo(v, final_results, xray, workers=min(speed_workers, 6), timeout=timeout)
+                    final_prefix = "clean_ips_full_tested" if is_full_combined else "clean_ips_upload_checked"
+                    txt, csvp = save_results(final_results, out_dir, final_prefix, include_speed_errors=True, vless_config=v)
+                except ScanInterrupted as interrupted:
+                    partial = interrupted.results if interrupted.results else up_pool
+                    final_results = partial + untested_rest
+                    interrupted_prefix = "clean_ips_full_interrupted" if is_full_combined else "clean_ips_upload_checked_interrupted"
+                    txt, csvp = save_results(final_results, out_dir, interrupted_prefix, include_speed_errors=True, vless_config=v)
+                    cprint("Ctrl+C detected. Partial strict upload results were saved.", "yellow")
+                    show_final_results(final_results, txt, csvp, filename_prefix=interrupted_prefix, vless_config=v, save_recommendations=False)
+                    return 130
+                show_final_results(final_results, txt, csvp, filename_prefix=final_prefix, vless_config=v, save_recommendations=False)
 
         summary_results = [r for r in final_results if r.ok] if final_results else []
         if summary_results and (args.max_latency > 0 or args.min_speed > 0):

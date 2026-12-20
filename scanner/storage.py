@@ -6,6 +6,7 @@ from typing import List, Optional, Tuple
 from scanner.analytics import (
     apply_result_filters,
     detect_stage_flags,
+    is_upload_check_stage,
     output_sort_key,
 )
 from scanner.config import make_vless_link
@@ -67,6 +68,16 @@ def _clean_error_message(err: str) -> str:
     return cleaned[:100].strip()
 
 
+def _fmt_strict_upload_status(r: ScanResult) -> str:
+    if r.strict_upload_ok is True:
+        return "PASS"
+    if r.strict_upload_ok is False:
+        return "FAIL"
+    if r.strict_upload_error and "429" in r.strict_upload_error:
+        return "RATE_LIMIT"
+    return "-"
+
+
 def _format_txt_line(
     r: ScanResult,
     *,
@@ -74,6 +85,7 @@ def _format_txt_line(
     is_speed: bool,
     is_longevity: bool,
     is_recheck: bool,
+    is_upload_check: bool = False,
     include_port_in_addr: bool,
     include_loc: bool,
     include_speed_errors: bool,
@@ -97,10 +109,23 @@ def _format_txt_line(
         extra_errs.append(f"up_err: {_clean_error_message(r.upload_error)}")
     extra = (" | " + ", ".join(extra_errs)) if extra_errs else ""
 
+    if is_upload_check:
+        up_s = f"{r.strict_upload_mbps:.2f} Mbps" if r.strict_upload_mbps is not None else "-"
+        sent_mb = f"{r.strict_upload_bytes / 1_000_000:.2f} MB"
+        ratio_s = f" | baseline: {r.strict_upload_ratio * 100:.0f}%" if r.strict_upload_ratio is not None else ""
+        err_s = f" | note: {_clean_error_message(r.strict_upload_error)}" if r.strict_upload_error else ""
+        return (
+            f"{addr} | upload_check: {_fmt_strict_upload_status(r)} | up: {up_s} | "
+            f"sent: {sent_mb}{ratio_s} | latency: {latency}{loc_str}{colo_str}{err_s}"
+        )
     if is_full:
+        strict_str = ""
+        if r.strict_upload_ok is not None or r.strict_upload_error:
+            ratio_s = f"({r.strict_upload_ratio * 100:.0f}%)" if r.strict_upload_ratio is not None else ""
+            strict_str = f" | strict_up: {_fmt_strict_upload_status(r)}{ratio_s}"
         return (
             f"{addr} | down: {down} | up: {up} | latency: {latency} | jitter: {jitter} | "
-            f"loss: {loss} | pass: {r.recheck_passed}/{r.recheck_total}{anti_drop}{loc_str}{colo_str} | HTTP {http_str}{extra}"
+            f"loss: {loss} | pass: {r.recheck_passed}/{r.recheck_total}{anti_drop}{strict_str}{loc_str}{colo_str} | HTTP {http_str}{extra}"
         )
     if is_speed:
         recheck_str = f" | latency: {latency} | jitter: {jitter} | loss: {loss}" if r.jitter_ms is not None else ""
@@ -124,18 +149,23 @@ def _format_txt_line(
 def _format_vless_metric(r: ScanResult, *, is_speed: bool, is_full: bool, is_longevity: bool) -> str:
     """Build remark tag metrics for exported VLESS links."""
     anti_tag = "_AntiDrop" if r.sustained is True else ""
+    up_ok_tag = "_UploadOK" if r.strict_upload_ok is True else ""
     colo_tag = f"{r.colo}_" if r.colo else ""
     if (is_speed or is_full) and r.speed_mbps is not None:
         if r.upload_mbps is not None:
-            return f"{colo_tag}{r.speed_mbps:.1f}D_{r.upload_mbps:.1f}U{anti_tag}"
-        return f"{colo_tag}{r.speed_mbps:.2f}Mbps{anti_tag}"
+            return f"{colo_tag}{r.speed_mbps:.1f}D_{r.upload_mbps:.1f}U{anti_tag}{up_ok_tag}"
+        return f"{colo_tag}{r.speed_mbps:.2f}Mbps{anti_tag}{up_ok_tag}"
+    if r.strict_upload_ok is True and r.strict_upload_mbps is not None:
+        return f"{colo_tag}UP{r.strict_upload_mbps:.2f}M_OK"
+    if r.strict_upload_ok is False:
+        return f"{colo_tag}UP_FAIL"
     if is_longevity and r.sustained is not None:
         if r.sustained:
             return f"{colo_tag}AntiDrop"
         loss_s = f"{r.longevity_loss:.0f}pct" if r.longevity_loss is not None else ""
         return f"{colo_tag}Drop{loss_s}"
     if r.latency_ms is not None:
-        return f"{colo_tag}{r.latency_ms:.0f}ms{anti_tag}"
+        return f"{colo_tag}{r.latency_ms:.0f}ms{anti_tag}{up_ok_tag}"
     return colo_tag.rstrip("_")
 
 
@@ -151,6 +181,7 @@ def save_results(
     """Save results with independent ordering per stage and support per-port separation."""
     output_dir.mkdir(parents=True, exist_ok=True)
     ok = apply_result_filters(results, max_latency_ms=max_latency_ms, min_speed_mbps=min_speed_mbps)
+    is_upload_check = is_upload_check_stage(filename_prefix, ok)
     is_full, is_speed, is_recheck, is_longevity = detect_stage_flags(filename_prefix, ok)
 
     sort_fn = output_sort_key(filename_prefix, ok)
@@ -172,7 +203,10 @@ def save_results(
         if min_speed_mbps > 0:
             lines.append(f"Min speed filter: {min_speed_mbps} Mbps")
     else:
-        if is_full:
+        if is_upload_check:
+            lines.append(f"# Cloud Scanner {APP_VERSION} - Strict Heavy Upload Gate ({len(ok)} items) | {now}")
+            lines.append("# Sequential exact-size upload verification against upload/packet-count throttling")
+        elif is_full:
             lines.append(f"# Cloud Scanner {APP_VERSION} - Fully Tested Endpoints ({len(ok)} items) | {now}")
             lines.append("# Evaluated: Stability (Loss/Jitter) + Anti-Drop (DPI endurance) + Download & Upload speed")
         elif is_speed:
@@ -191,6 +225,7 @@ def save_results(
                     is_speed=is_speed,
                     is_longevity=is_longevity,
                     is_recheck=is_recheck,
+                    is_upload_check=is_upload_check,
                     include_port_in_addr=True,
                     include_loc=True,
                     include_speed_errors=include_speed_errors,
@@ -200,7 +235,45 @@ def save_results(
 
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        if is_full:
+        if is_upload_check:
+            w.writerow([
+                "ip",
+                "port",
+                "ip_country",
+                "ip_city",
+                "ip_org",
+                "ip_location",
+                "upload_check_status",
+                "strict_upload_mbps",
+                "strict_upload_bytes",
+                "strict_upload_duration_s",
+                "baseline_ratio_pct",
+                "latency_ms",
+                "colo_code",
+                "colo_location",
+                "strict_upload_error",
+                "tested_at",
+            ])
+            for r in ok:
+                w.writerow([
+                    r.ip,
+                    r.port,
+                    r.ip_country or "",
+                    r.ip_city or "",
+                    r.ip_org or "",
+                    format_ip_location(r.ip_country, r.ip_city) if r.ip_country else "",
+                    _fmt_strict_upload_status(r),
+                    f"{r.strict_upload_mbps:.2f}" if r.strict_upload_mbps is not None else "",
+                    r.strict_upload_bytes or "",
+                    f"{r.strict_upload_duration:.3f}" if r.strict_upload_duration is not None else "",
+                    f"{r.strict_upload_ratio * 100:.0f}" if r.strict_upload_ratio is not None else "",
+                    f"{r.latency_ms:.1f}" if r.latency_ms is not None else "",
+                    r.colo or "",
+                    format_cf_colo(r.colo) if r.colo else "",
+                    _clean_error_message(r.strict_upload_error),
+                    now,
+                ])
+        elif is_full:
             w.writerow([
                 "ip",
                 "port",
@@ -512,6 +585,7 @@ def save_results(
                     is_speed=is_speed,
                     is_longevity=is_longevity,
                     is_recheck=is_recheck,
+                    is_upload_check=is_upload_check,
                     include_port_in_addr=False,
                     include_loc=False,
                     include_speed_errors=False,
@@ -651,6 +725,10 @@ def save_scan_summary_report(
     has_recheck = any(r.jitter_ms is not None for r in ok)
     has_longevity = any(r.sustained is not None for r in ok)
     has_speed = any(r.speed_mbps is not None for r in ok)
+    has_strict_up = any(
+        r.strict_upload_ok is not None or r.strict_upload_mbps is not None or bool(r.strict_upload_error)
+        for r in ok
+    )
 
     if has_recheck:
         recheck_pass = sum(1 for r in ok if r.recheck_passed and r.recheck_passed > 0)
@@ -664,6 +742,16 @@ def save_scan_summary_report(
         has_any_ul = any(r.upload_mbps is not None for r in speed_tested)
         ul_str = f" | Top UL: {max((r.upload_mbps for r in speed_tested if r.upload_mbps is not None), default=0.0):.2f} Mbps" if has_any_ul else ""
         lines.append(f"  * Stage 5: Speed Benchmarks          : {len(speed_tested)} tested (Top DL: {top_dl:.2f} Mbps{ul_str})")
+    if has_strict_up:
+        up_tested = [
+            r for r in ok
+            if r.strict_upload_ok is not None or r.strict_upload_mbps is not None or bool(r.strict_upload_error)
+        ]
+        up_pass = sum(1 for r in up_tested if r.strict_upload_ok is True)
+        up_429 = sum(1 for r in up_tested if r.strict_upload_ok is None and "429" in (r.strict_upload_error or ""))
+        top_up = max((r.strict_upload_mbps for r in up_tested if r.strict_upload_mbps is not None), default=0.0)
+        rl_str = f" | Rate-limited: {up_429}" if up_429 else ""
+        lines.append(f"  * Stage 6: Strict Heavy Upload Gate  : {up_pass}/{len(up_tested)} passed (Top UL: {top_up:.2f} Mbps{rl_str})")
 
     lines.extend([
         "",
@@ -684,10 +772,15 @@ def save_scan_summary_report(
         lines.append("")
 
     ep_w = max(26, max((len(r.endpoint) for r in ok), default=0) + 2)
+    up_gate_col = f" {'UpGate':<11}" if has_strict_up else ""
+    header_line = (
+        f"  {'#':<4} {'Endpoint':<{ep_w}} {'Latency':<10} {'Jitter':<9} {'Loss%':<7} "
+        f"{'Anti-Drop':<11} {'Download':<12} {'Upload':<11}{up_gate_col} PoP (Colo)"
+    )
     lines.extend([
         "4. DETAILED ENDPOINT BENCHMARK TABLE",
         sub_sep,
-        f"  {'#':<4} {'Endpoint':<{ep_w}} {'Latency':<10} {'Jitter':<9} {'Loss%':<7} {'Anti-Drop':<11} {'Download':<12} {'Upload':<11} {'PoP (Colo)'}",
+        header_line,
         sub_sep,
     ])
 
@@ -698,8 +791,9 @@ def save_scan_summary_report(
         ad = _fmt_summary_ad(r)
         dl = f"{r.speed_mbps:.2f}M" if r.speed_mbps is not None else "-"
         ul = f"{r.upload_mbps:.2f}M" if r.upload_mbps is not None else "-"
+        up_gate = f" {_fmt_strict_upload_status(r):<11}" if has_strict_up else ""
         colo = format_cf_colo(r.colo) if r.colo else "-"
-        lines.append(f"  {i:<4} {r.endpoint:<{ep_w}} {lat:<10} {jit:<9} {loss:<7} {ad:<11} {dl:<12} {ul:<11} {colo}")
+        lines.append(f"  {i:<4} {r.endpoint:<{ep_w}} {lat:<10} {jit:<9} {loss:<7} {ad:<11} {dl:<12} {ul:<11}{up_gate} {colo}")
 
     lines.extend([
         sub_sep,

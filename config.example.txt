@@ -28,11 +28,12 @@ max_targets = 2000
 # ==============================================================
 # Quality, Anti-Drop & Speed Testing Settings
 # ==============================================================
-# Post-scan test mode: full | stability | longevity | speed | none
+# Post-scan test mode: full | stability | longevity | speed | upload_check | none
 # full: Stability + Anti-Drop (DPI Endurance) + Download & Upload Speed
 # stability: Stability (Loss% + Jitter) only
 # longevity: Anti-Drop Endurance test only
 # speed: Download & Upload Speed only
+# upload_check: Sequential heavy upload gate (exact MB, no shrinking, optional no-VPN baseline comparison)
 # none: Skip post-scan testing
 post_scan_mode = full
 
@@ -59,3 +60,24 @@ speed_duration = 5
 
 # Speed test concurrency workers
 speed_workers = 6
+
+# ==============================================================
+# Strict / Heavy Upload Gate (Upload/Packet-Count Firewall Test)
+# ==============================================================
+# Exact upload size in MB for upload_check mode (no automatic shrinking or 50KB fallback)
+strict_upload_mb = 12
+
+# Number of top diverse endpoints to test sequentially (workers=1)
+strict_upload_top = 10
+
+# Per-endpoint socket inactivity timeout in seconds
+strict_upload_timeout = 60
+
+# POST endpoint accepting raw streaming uploads
+strict_upload_url = https://speed.cloudflare.com/__up
+
+# Measure direct no-VPN upload baseline once before testing (pass >= 65% of baseline)
+strict_upload_baseline = true
+
+# Also run strict upload check at the end of full mode on top winners
+strict_upload_in_full = false

@@ -245,4 +245,42 @@ def test_filter_diverse_endpoints():
     assert [r.ip for r in backfilled] == ["104.16.1.1", "104.16.1.2", "104.16.1.3", "104.16.1.4"]
 
 
+def test_smart_recommendations_prioritizes_strict_upload_verified():
+    results = [
+        ScanResult(ip="1.1.1.1", port=2096, ok=True, latency_ms=50.0, strict_upload_ok=False, strict_upload_error="Dropped after 0.0/12.0 MB"),
+        ScanResult(ip="1.1.1.2", port=443, ok=True, latency_ms=250.0, strict_upload_ok=True, strict_upload_mbps=6.5, strict_upload_bytes=12_000_000, strict_upload_ratio=0.9),
+    ]
+    recs = get_smart_recommendations(results)
+    by_cat = {r.category: r for r in recs}
+    assert by_cat["Gaming"].result.ip == "1.1.1.2"
+    assert "Upload Verified" in by_cat
+    assert by_cat["Upload Verified"].result.ip == "1.1.1.2"
+
+
+def test_full_stage_not_overridden_by_strict_upload_metrics():
+    from scanner.analytics import full_sort_key, is_upload_check_stage
+
+    r_pass = ScanResult(ip="1.1.1.1", port=443, ok=True, sustained=True, speed_mbps=5.0, strict_upload_ok=True, strict_upload_mbps=4.0)
+    r_fail = ScanResult(ip="1.1.1.2", port=443, ok=True, sustained=True, speed_mbps=50.0, strict_upload_ok=False)
+
+    assert is_upload_check_stage("clean_ips_full_tested", [r_pass, r_fail]) is False
+    assert is_upload_check_stage("clean_ips_upload_checked", [r_pass, r_fail]) is True
+    assert sorted([r_fail, r_pass], key=full_sort_key)[0].ip == "1.1.1.1"
+
+
+def test_smart_recommendations_excludes_failed_upload_from_general_and_streaming():
+    results = [
+        ScanResult(ip="1.1.1.1", port=443, ok=True, latency_ms=200.0, strict_upload_ok=True, strict_upload_mbps=6.0),
+        ScanResult(ip="1.1.1.2", port=443, ok=True, latency_ms=210.0, strict_upload_ok=True, strict_upload_mbps=5.5),
+        ScanResult(ip="1.1.1.3", port=2096, ok=True, latency_ms=50.0, strict_upload_ok=False, strict_upload_error="Dropped"),
+    ]
+    recs = get_smart_recommendations(results)
+    for rec in recs:
+        assert rec.result.ip != "1.1.1.3"
+    assert "General Web" not in {r.category for r in recs}
+
+
+
+
+
 

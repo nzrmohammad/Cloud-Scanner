@@ -6,6 +6,7 @@ from scanner.analytics import (
     apply_result_filters,
     detect_stage_flags,
     get_smart_recommendations,
+    is_upload_check_stage,
     output_sort_key,
     summarize_failure_diagnostics,
 )
@@ -543,10 +544,14 @@ def show_final_results(
     display_limit: Optional[int] = 50,
     save_recommendations: bool = True,
 ) -> None:
+    is_upload_check = is_upload_check_stage(filename_prefix, results)
     is_full, is_speed, is_recheck, is_longevity = detect_stage_flags(filename_prefix, results)
-    is_speed_stage = is_speed or is_full
+    is_speed_stage = (is_speed or is_full) and not is_upload_check
 
-    if is_speed_stage:
+    if is_upload_check:
+        working_pool = [r for r in results if r.ok]
+        failed = len([r for r in results if not r.ok])
+    elif is_speed_stage:
         def _has_speed_ok(r: ScanResult) -> bool:
             return r.ok and (
                 (r.speed_mbps is not None and r.speed_mbps > 0)
@@ -612,7 +617,35 @@ def show_final_results(
             table.add_column("IP Loc", justify="center", style="bright_blue", no_wrap=True)
         if has_colo:
             table.add_column("Colo", justify="center", style="bright_cyan", no_wrap=True)
-        if is_full:
+        if is_upload_check:
+            table.add_column("Status", justify="center", no_wrap=True)
+            table.add_column("Upload", justify="right", style="bright_magenta", no_wrap=True)
+            table.add_column("Sent", justify="right", style="cyan", no_wrap=True)
+            table.add_column("Base%", justify="right", style="yellow", no_wrap=True)
+            table.add_column("Ping", justify="right", style="green", no_wrap=True)
+            table.add_column("Note", style="dim")
+            for i, r in enumerate(display_items, 1):
+                if r.strict_upload_ok is True:
+                    st_badge = "[green]PASS[/green]"
+                elif r.strict_upload_ok is False:
+                    st_badge = "[red]FAIL[/red]"
+                elif r.strict_upload_error and "429" in r.strict_upload_error:
+                    st_badge = "[yellow]429[/yellow]"
+                else:
+                    st_badge = "-"
+                up_s = f"{r.strict_upload_mbps:.2f}M" if r.strict_upload_mbps is not None else "-"
+                sent_s = f"{r.strict_upload_bytes / 1_000_000:.1f}MB"
+                ratio_s = f"{r.strict_upload_ratio * 100:.0f}%" if r.strict_upload_ratio is not None else "-"
+                latency = f"{r.latency_ms:.0f}ms" if r.latency_ms is not None else "-"
+                row = [str(i), r.ip, str(r.port)]
+                if has_loc:
+                    row.append(format_ip_location(r.ip_country, r.ip_city) if r.ip_country else "-")
+                if has_colo:
+                    row.append(format_cf_colo(r.colo, short=True) if r.colo else "-")
+                row.extend([st_badge, up_s, sent_s, ratio_s, latency, (r.strict_upload_error or "")[:40]])
+                table.add_row(*row)
+        elif is_full:
+            has_strict_up = any(r.strict_upload_ok is not None or bool(r.strict_upload_error) for r in ok)
             table.add_column("Down", justify="right", style="yellow", no_wrap=True)
             if has_upload:
                 table.add_column("Up", justify="right", style="bright_magenta", no_wrap=True)
@@ -621,6 +654,8 @@ def show_final_results(
             table.add_column("Loss", justify="right", style="magenta", no_wrap=True)
             if has_longevity:
                 table.add_column("Drop", justify="center", no_wrap=True)
+            if has_strict_up:
+                table.add_column("UpChk", justify="center", no_wrap=True)
             table.add_column("Pass", justify="right", no_wrap=True)
             table.add_column("HTTP", justify="right", no_wrap=True, min_width=4)
             for i, r in enumerate(display_items, 1):
@@ -641,6 +676,15 @@ def show_final_results(
                 row.extend([latency, jitter, loss])
                 if has_longevity:
                     row.append(_rich_drop_badge(r))
+                if has_strict_up:
+                    if r.strict_upload_ok is True:
+                        row.append("[green]PASS[/green]")
+                    elif r.strict_upload_ok is False:
+                        row.append("[red]FAIL[/red]")
+                    elif r.strict_upload_error and "429" in r.strict_upload_error:
+                        row.append("[yellow]429[/yellow]")
+                    else:
+                        row.append("-")
                 row.extend([recheck, str(r.status_code or "")])
                 table.add_row(*row)
         elif is_longevity:
@@ -741,7 +785,22 @@ def show_final_results(
             loc_str = f" loc={format_ip_location(r.ip_country, r.ip_city)}" if r.ip_country else ""
             colo_str = f" colo={format_cf_colo(r.colo, short=True)}" if r.colo else ""
             http_str = str(r.status_code) if r.status_code is not None else "-"
-            if is_full:
+            if is_upload_check:
+                if r.strict_upload_ok is True:
+                    st_txt = "PASS"
+                elif r.strict_upload_ok is False:
+                    st_txt = "FAIL"
+                elif r.strict_upload_error and "429" in r.strict_upload_error:
+                    st_txt = "429"
+                else:
+                    st_txt = "-"
+                up_s = f"{r.strict_upload_mbps:.2f} Mbps" if r.strict_upload_mbps is not None else "-"
+                sent_s = f"{r.strict_upload_bytes / 1_000_000:.2f} MB"
+                ratio_s = f" base={r.strict_upload_ratio * 100:.0f}%" if r.strict_upload_ratio is not None else ""
+                err_s = f" note={r.strict_upload_error}" if r.strict_upload_error else ""
+                latency = f"{r.latency_ms:.1f} ms" if r.latency_ms is not None else "-"
+                print(f"{i}. {r.endpoint}{loc_str}{colo_str} status={st_txt} up={up_s} sent={sent_s}{ratio_s} latency={latency}{err_s}")
+            elif is_full:
                 down = f"{r.speed_mbps:.2f} Mbps" if r.speed_mbps is not None else "-"
                 up = f"{r.upload_mbps:.2f} Mbps" if r.upload_mbps is not None else "-"
                 latency = f"{r.latency_ms:.1f} ms" if r.latency_ms is not None else "-"
@@ -797,7 +856,7 @@ def handle_post_scan_testing_tui(
     def_ul = max(0, min(500, cfg.upload_mb))
     def_speed_dur = max(1, min(300, cfg.speed_duration))
     def_workers = max(1, min(50, cfg.speed_workers or min(concurrency, 5)))
-    mode_to_idx = {"full": 0, "stability": 1, "longevity": 2, "speed": 3, "none": 4}
+    mode_to_idx = {"full": 0, "stability": 1, "longevity": 2, "speed": 3, "upload_check": 4, "none": 5}
     default_menu_idx = mode_to_idx.get(cfg.post_scan_mode, 0)
 
     menu_rows = [
@@ -805,6 +864,7 @@ def handle_post_scan_testing_tui(
         ("Stability & Jitter Test only", "Measure Packet Loss% and Latency Jitter across multiple pings"),
         ("Anti-Drop / DPI Endurance only", f"Test connection endurance ({max(5, def_longevity or 30)}s) against DPI throttling & drops"),
         ("Speed Test (Download & Upload)", "Measure download and upload speed (Mbps) for working endpoints"),
+        ("Strict Upload Check (Firewall)", f"Sequential exact {cfg.strict_upload_mb}MB upload (workers=1, no shrinking, baseline%)"),
         ("Skip Post-Scan Testing", "Keep initial scan results and proceed to final menu"),
     ]
     try:
@@ -814,45 +874,65 @@ def handle_post_scan_testing_tui(
     except NavigationBack:
         return working_results, output_dir / "clean_ips.txt", output_dir / "clean_ips.csv", "clean_ips"
 
-    if choice == 4:
+    if choice == 5:
         return working_results, output_dir / "clean_ips.txt", output_dir / "clean_ips.csv", "clean_ips"
 
     max_candidates = len(working_results)
-    cfg_top = cfg.top_targets if cfg.top_targets > 0 else max_candidates
+    if choice == 4:
+        cfg_top = max(1, min(cfg.strict_upload_top, max_candidates))
+    else:
+        cfg_top = cfg.top_targets if cfg.top_targets > 0 else max_candidates
     default_test_count = max(1, min(cfg_top, max_candidates))
 
     try:
         test_count = prompt_int_nav("Number of top endpoints to test", default_test_count, 1, max_candidates, allow_back=True)
-        mode_map = {0: "full", 1: "stability", 2: "longevity", 3: "speed"}
+        mode_map = {0: "full", 1: "stability", 2: "longevity", 3: "speed", 4: "upload_check"}
         mode = mode_map[choice]
         sample_count = 0
         longevity_duration = 0
         speed_mb, upload_mb, speed_duration = 0, 0, 0
+        strict_up_mb = max(1, min(200, cfg.strict_upload_mb))
+        strict_up_timeout = max(10, min(600, cfg.strict_upload_timeout))
+        strict_up_baseline = cfg.strict_upload_baseline
+        workers = 1
 
-        if mode in ("full", "stability"):
-            sample_count = prompt_int_nav("Ping samples per IP for jitter & loss", def_samples, 2, 50, allow_back=True)
-        if mode == "full":
-            longevity_duration = prompt_int_nav(
-                "Anti-Drop endurance duration (seconds, 0 to skip)", def_longevity, 0, 600, allow_back=True
-            )
-        elif mode == "longevity":
-            longevity_duration = prompt_int_nav(
-                "Anti-Drop endurance duration (seconds)", max(5, def_longevity or 30), 5, 600, allow_back=True
-            )
-        if mode in ("full", "speed"):
-            speed_mb = prompt_int_nav("Download size per IP (MB, 0 to skip)", def_dl, 0, 500, allow_back=True)
-            upload_mb = prompt_int_nav("Upload size per IP (MB, 0 to skip)", def_ul, 0, 500, allow_back=True)
-            speed_duration = prompt_int_nav("Speed test duration limit (seconds)", def_speed_dur, 1, 300, allow_back=True)
+        if mode == "upload_check":
+            strict_up_mb = prompt_int_nav("Exact upload size per IP (MB, no shrinking)", strict_up_mb, 1, 200, allow_back=True)
+            strict_up_timeout = prompt_int_nav("Timeout per endpoint (seconds)", strict_up_timeout, 10, 600, allow_back=True)
+            strict_up_baseline = prompt_confirm_nav("Measure direct no-VPN baseline upload first?", default=strict_up_baseline, allow_back=True)
+        else:
+            if mode in ("full", "stability"):
+                sample_count = prompt_int_nav("Ping samples per IP for jitter & loss", def_samples, 2, 50, allow_back=True)
+            if mode == "full":
+                longevity_duration = prompt_int_nav(
+                    "Anti-Drop endurance duration (seconds, 0 to skip)", def_longevity, 0, 600, allow_back=True
+                )
+            elif mode == "longevity":
+                longevity_duration = prompt_int_nav(
+                    "Anti-Drop endurance duration (seconds)", max(5, def_longevity or 30), 5, 600, allow_back=True
+                )
+            if mode in ("full", "speed"):
+                speed_mb = prompt_int_nav("Download size per IP (MB, 0 to skip)", def_dl, 0, 500, allow_back=True)
+                upload_mb = prompt_int_nav("Upload size per IP (MB, 0 to skip)", def_ul, 0, 500, allow_back=True)
+                speed_duration = prompt_int_nav("Speed test duration limit (seconds)", def_speed_dur, 1, 300, allow_back=True)
 
-        w_default = min(concurrency, 10) if mode == "stability" and settings is None else def_workers
-        w_max = 50
-        workers = prompt_int_nav("Testing workers", max(1, min(w_default, w_max)), 1, w_max, allow_back=True)
+            w_default = min(concurrency, 10) if mode == "stability" and settings is None else def_workers
+            w_max = 50
+            workers = prompt_int_nav("Testing workers", max(1, min(w_default, w_max)), 1, w_max, allow_back=True)
+            strict_up_in_full = False
+            if mode == "full":
+                strict_up_in_full = prompt_confirm_nav(
+                    f"Run strict {strict_up_mb}MB upload check on top {min(test_count, cfg.strict_upload_top)} winner(s)?",
+                    default=cfg.strict_upload_in_full,
+                    allow_back=True,
+                )
     except NavigationBack:
         return working_results, output_dir / "clean_ips.txt", output_dir / "clean_ips.csv", "clean_ips"
 
     from scanner.engine import execute_configured_post_scan_tests
     from scanner.ui.terminal import cprint, progress_reporter, render_stage
 
+    strict_up_top = test_count if mode == "upload_check" else max(1, min(test_count, cfg.strict_upload_top))
     post_settings = AppSettings(
         post_scan_mode=mode,
         top_targets=test_count,
@@ -865,6 +945,12 @@ def handle_post_scan_testing_tui(
         speed_workers=workers,
         timeout=timeout,
         test_url=test_url,
+        strict_upload_mb=strict_up_mb,
+        strict_upload_top=strict_up_top,
+        strict_upload_timeout=strict_up_timeout,
+        strict_upload_url=cfg.strict_upload_url,
+        strict_upload_baseline=strict_up_baseline,
+        strict_upload_in_full=(strict_up_in_full if mode == "full" else False),
     )
 
     return execute_configured_post_scan_tests(

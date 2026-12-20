@@ -165,7 +165,7 @@ class ConfigManager:
                                 settings.output_dir = Path(val)
                     elif key in ("post_scan_mode", "mode"):
                         mode_val = val.lower()
-                        if mode_val in ("full", "stability", "longevity", "speed", "none"):
+                        if mode_val in ("full", "stability", "longevity", "speed", "upload_check", "none"):
                             settings.post_scan_mode = mode_val
                     elif key in ("top_targets", "top_count"):
                         if val.lower() in ("0", "unlimited", "none", "all", "inf", "infinity"):
@@ -200,6 +200,25 @@ class ConfigManager:
                         parsed_int = _parse_bounded_int(key, val, 1, 50)
                         if parsed_int is not None:
                             settings.speed_workers = parsed_int
+                    elif key == "strict_upload_mb":
+                        parsed_int = _parse_bounded_int(key, val, 1, 200)
+                        if parsed_int is not None:
+                            settings.strict_upload_mb = parsed_int
+                    elif key == "strict_upload_top":
+                        parsed_int = _parse_bounded_int(key, val, 1, 100)
+                        if parsed_int is not None:
+                            settings.strict_upload_top = parsed_int
+                    elif key == "strict_upload_timeout":
+                        parsed_int = _parse_bounded_int(key, val, 10, 600)
+                        if parsed_int is not None:
+                            settings.strict_upload_timeout = parsed_int
+                    elif key == "strict_upload_url":
+                        if val.startswith("http"):
+                            settings.strict_upload_url = val
+                    elif key == "strict_upload_baseline":
+                        settings.strict_upload_baseline = val.lower() in ("true", "1", "yes", "on")
+                    elif key == "strict_upload_in_full":
+                        settings.strict_upload_in_full = val.lower() in ("true", "1", "yes", "on")
                 elif line.startswith("vless://") and not settings.vless_raw:
                     settings.vless_raw = line
 
